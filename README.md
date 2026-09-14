@@ -7,7 +7,7 @@ Claude authenticates with OAuth 2.1 + DCR (which the connector form requires). E
 consent secret selects their own GitHub PAT and their own account. Zero runtime dependencies, no
 database, all state in memory.
 
-This is **not** a GitHub MCP passthrough. It exposes seven tools and nothing else.
+This is **not** a GitHub MCP passthrough. It exposes eight tools and nothing else.
 
 ## The tools
 
@@ -20,12 +20,18 @@ This is **not** a GitHub MCP passthrough. It exposes seven tools and nothing els
 | `show_commit` | One commit's author, message, and per-file diff. Read-only. |
 | `commit_edits` | Applies an ordered list of edits and pushes them as **one** commit. The only tool that edits markdown. |
 | `create_repo` | Creates a repository and seeds it with its own `INDEX.md`. |
+| `agent_instructions` | The instruction block to paste at an agent that will work in one repository. Read-only. |
 
 Every tool except `create_repo` **requires** `repo` — a bare name (`"notes"`) or `"owner/name"`.
 Start a session with `overview(repo)`; it is the one call that tells you what is in there.
 
-`AGENT-TEMPLATE.md` is the instruction block to paste at an agent that will use this connector, and
-`./connector-prompt.sh <repo>` fills in the repository name and copies it to the clipboard.
+`agent_instructions(repo)` returns the block to paste at an agent that will use this connector, so
+an agent can set up a project end to end: `create_repo` then `agent_instructions`. It touches the
+repository first and names the canonical `owner/name`, because the block is pasted into
+instructions that outlive the conversation that produced it — an unreachable repository is worth
+catching here rather than there. The block's text lives in `src/instructions.ts`, which is also
+what `./connector-prompt.sh <repo>` reads to copy the same words to the clipboard, and
+`AGENT-TEMPLATE.md` notes what the block deliberately leaves out.
 
 ## Many repositories, one connection
 
@@ -256,7 +262,7 @@ Both people add the same URL; the secret each types binds their session to their
 npm install && npm run build
 npm run test:unit       # 92 assertions: scanner, edit ops, byte fidelity — no network
 
-# integration: 258 assertions against a stateful fake GitHub
+# integration: 269 assertions against a stateful fake GitHub
 USER1_NAME=alice USER1_SECRET=secret-alice USER1_PAT=pat-alice \
 USER2_NAME=bob   USER2_SECRET=secret-bob   USER2_PAT=pat-bob \
 USER3_NAME=frank USER3_SECRET=secret-frank USER3_PAT=pat-frank \

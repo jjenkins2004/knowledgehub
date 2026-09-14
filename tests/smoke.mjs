@@ -1,6 +1,8 @@
 // End-to-end: OAuth walk, then the MCP tool layer against a stateful fake GitHub.
 // Run the server first with GITHUB_API_URL pointed at 127.0.0.1:8899 (see README).
+import { execFileSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
+import { fileURLToPath } from "node:url";
 import { startFakeGitHub } from "./fake-github.mjs";
 
 const B = "http://127.0.0.1:8787";
@@ -140,7 +142,7 @@ const list = (await rpc(A, "tools/list", {})).body.result.tools;
 const names = list.map((t) => t.name).sort();
 const TOOLS_BY_NAME = Object.fromEntries(list.map((t) => [t.name, t]));
 ok("EXACTLY the intended tools are exposed, no GitHub passthrough",
-  JSON.stringify(names) === JSON.stringify(["commit_edits", "create_repo", "history", "list_md", "overview", "read_md", "show_commit"]), JSON.stringify(names));
+  JSON.stringify(names) === JSON.stringify(["agent_instructions", "commit_edits", "create_repo", "history", "list_md", "overview", "read_md", "show_commit"]), JSON.stringify(names));
 ok("every tool has a title, object schema and annotations",
   list.every((t) => t.title && t.inputSchema?.type === "object" && t.inputSchema.additionalProperties === false && t.annotations));
 ok("reads are readOnlyHint, commit_edits is destructiveHint",
@@ -857,6 +859,7 @@ gh.seed("alice/notes", { files: { "h1.md": "# One\n\nalpha\n", "h2.md": "# Two\n
     ["read_md", { path: "guide.md" }],
     ["history", {}],
     ["show_commit", { sha: "abcdef1" }],
+    ["agent_instructions", {}],
     ["commit_edits", { message: "m", edits: [{ op: "write", path: "x.md", content: "# x\n" }] }],
   ]) {
     const r = await rawCall(A, tool, args);
@@ -867,7 +870,7 @@ gh.seed("alice/notes", { files: { "h1.md": "# One\n\nalpha\n", "h2.md": "# Two\n
   const empty = await rawCall(A, "list_md", { repo: "" });
   ok("an empty repo string is refused, not treated as unset-and-defaulted",
     empty.body?.result?.isError && /repo is required/.test(empty.body.result.content[0].text));
-  ok("the schema marks repo required on all five",
+  ok("the schema marks repo required on every tool but create_repo",
     list.filter((t) => t.name !== "create_repo").every((t) => (t.inputSchema.required || []).includes("repo")),
     JSON.stringify(list.map((t) => [t.name, t.inputSchema.required])));
   ok("create_repo takes no repo", !("repo" in TOOLS_BY_NAME.create_repo.inputSchema.properties));
@@ -968,6 +971,51 @@ for (const r of ["alice/notes", "alice/second"]) gh.state.collaborators.set(r, n
   ok("a 403 explains the PAT scope rather than the generic contents message",
     denied.isError && /Administration: Read and write/.test(denied.text) && /Nothing was created/.test(denied.text), denied.text.slice(0, 400));
   ok("a denied creation leaves no repo", !gh.state.repos.has("alice/denied"));
+}
+
+/* ---------------- agent_instructions ---------------- */
+
+const BEGIN = "--- BEGIN AGENT INSTRUCTIONS ---";
+const END = "--- END AGENT INSTRUCTIONS ---";
+
+{
+  const r = await call(A, "agent_instructions", { repo: "notes" });
+  ok("agent_instructions returns the block", !r.isError && /Project context lives in the GitHub repository/.test(r.text), r.text.slice(0, 200));
+  ok("it names the canonical owner/name, not the bare name it was asked with",
+    /repository `alice\/notes`/.test(r.text) && !/repository `notes`/.test(r.text), r.text.slice(0, 200));
+  ok("no {{REPO}} survives substitution", !r.text.includes("{{REPO}}"), r.text.slice(0, 400));
+  // The ledger quotes a held batch's commit message verbatim, so a rule would not be a delimiter
+  // the block owns. These markers are.
+  ok("the block is fenced by markers nothing else in a result can emit",
+    r.text.split(END).length === 2 && r.text.indexOf("PENDING:") > r.text.indexOf(END), r.text.slice(-400));
+
+  // The whole point of one source of truth: the tool and the script must emit the same bytes.
+  const script = fileURLToPath(new URL("../connector-prompt.sh", import.meta.url));
+  const viaScript = execFileSync(script, ["alice/notes", "--print"], { encoding: "utf8" });
+  ok("the script and the tool hand out identical text",
+    r.text.split(`${BEGIN}\n`)[1].split(END)[0] === viaScript, JSON.stringify(viaScript.slice(0, 80)));
+
+  const missing = await call(A, "agent_instructions", { repo: "no-such-repo" });
+  ok("instructions for a repository this connection cannot reach are refused",
+    missing.isError && !/Project context lives/.test(missing.text), missing.text.slice(0, 200));
+
+  // "owner/name" skips name resolution, so this is the path on which the tool would otherwise
+  // issue no request at all and hand out a block for a repository that does not exist.
+  const ghost = await call(A, "agent_instructions", { repo: "alice/not-a-repo" });
+  ok("a fully-qualified name is proved too, not taken on trust",
+    ghost.isError && !/Project context lives/.test(ghost.text), ghost.text.slice(0, 200));
+
+  const created = await call(A, "create_repo", { name: "handoff", overview: "what it holds" });
+  ok("create_repo points at agent_instructions for the handoff",
+    /agent_instructions\(\{repo:"handoff"\}\)/.test(created.text), created.text.slice(-300));
+
+  // Deliberately after create_repo: it clears the cached roster, so resolving "handoff" really
+  // goes to GitHub and the log below is not empty for the wrong reason.
+  gh.log.length = 0;
+  const viaNew = await call(A, "agent_instructions", { repo: "handoff" });
+  ok("it reaches GitHub and mutates nothing",
+    !viaNew.isError && gh.log.length > 0 && gh.log.every((e) => e.method === "GET"),
+    JSON.stringify(gh.log.map((e) => `${e.method} ${e.path}`)));
 }
 
 /* ---------------- batch read and outlines ---------------- */

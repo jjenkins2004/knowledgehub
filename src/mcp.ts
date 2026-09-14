@@ -1,4 +1,4 @@
-/* MCP server: JSON-RPC dispatch and the three exposed tools.
+/* MCP server: JSON-RPC dispatch and the tools this server exposes.
    No GitHub tool is proxied. This server terminates MCP itself. */
 
 import { randomBytes } from "node:crypto";
@@ -9,6 +9,7 @@ import {
   REPO_NAME_RE,
   ToolError,
   User,
+  branchOf,
   commitEdits,
   createRepo,
   history,
@@ -24,6 +25,7 @@ import {
   validatePath,
   validateReadPath,
 } from "./github.js";
+import { renderAgentInstructions } from "./instructions.js";
 import { EditError } from "./md.js";
 
 const KNOWN_VERSIONS = ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
@@ -301,12 +303,31 @@ export const TOOLS = [
     },
     annotations: { title: "Create a repository", readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
   },
+  {
+    name: "agent_instructions",
+    title: "Instructions for using a repository",
+    description:
+      "Return the instruction block to give an agent that will work in one repository through this connector — how to start with " +
+      "overview, how to read in batches, how to batch every change into one commit_edits call. Read-only. " +
+      "Call it after create_repo, or whenever someone is setting up an agent or a project against a repository: the block is the " +
+      "handoff, and it is written to be pasted into that agent's own instructions verbatim. It touches the repository first, so a " +
+      "repository this connection cannot reach fails here rather than inside a block someone has already pasted, and the block " +
+      "names that repository's canonical owner/name throughout.",
+    inputSchema: {
+      type: "object",
+      properties: { repo: REPO_PROP },
+      required: ["repo"],
+      additionalProperties: false,
+    },
+    annotations: { title: "Instructions for using a repository", readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+  },
 ];
 
 const INSTRUCTIONS =
   "Markdown editing for GitHub repositories. Start work in a repository by calling overview(repo) — it returns that repository's " +
   "own INDEX.md router plus every file path, which is what tells you where anything is. Then read with read_md and list_md; change " +
-  "markdown with commit_edits, which always produces exactly one commit; make a new repository with create_repo. " +
+  "markdown with commit_edits, which always produces exactly one commit; make a new repository with create_repo, and get the " +
+  "instruction block for an agent that will work in one with agent_instructions. " +
   "There is no staging area and nothing is ever " +
   "queued: an edit exists only once commit_edits returns a commit SHA. Prefer one commit_edits call carrying every change you intend, " +
   "rather than one call per file, and prefer read_md({paths:[...]}) over one call per file. " +
@@ -549,6 +570,23 @@ async function callTool(user: User, name: string, args: Record<string, unknown>)
     return text(capResult(out) + ledger(user.id));
   }
 
+  if (name === "agent_instructions") {
+    // A bare name was proved by resolving it, but "owner/name" skips that lookup and this is the
+    // one tool that would otherwise issue no request at all. Touch the repository: the block is
+    // pasted into instructions that outlive this conversation, so naming an unreachable
+    // repository is a failure nobody would see until much later.
+    await branchOf(ctx);
+    // The block is meant to be copied out whole and the ledger below it is not part of it, so it
+    // is fenced by lines nothing else in a result can produce — a rule would not do, because a
+    // held batch's commit message is quoted into the ledger verbatim.
+    return text(
+      `Agent instructions for ${ctx.repo}. Paste everything between the BEGIN and END lines into the instructions ` +
+        `of the agent that will work in this repository.\n\n--- BEGIN AGENT INSTRUCTIONS ---\n` +
+        `${renderAgentInstructions(ctx.repo)}--- END AGENT INSTRUCTIONS ---` +
+        ledger(user.id)
+    );
+  }
+
   if (name === "commit_edits") {
     const message = str(args.message, "message");
     // The schema advertises these bounds; nothing else enforces them.
@@ -644,7 +682,8 @@ async function createRepoTool(user: User, args: Record<string, unknown>) {
   if (r.seeded) {
     out +=
       `\n\nSeeded ${r.seeded.path} on ${r.branch} in commit ${r.seeded.sha.slice(0, 7)}\n${r.seeded.url}\n\n` +
-      `Reachable now: pass repo:"${name}" to list_md, read_md, history, show_commit and commit_edits. No reconfiguration is needed.`;
+      `Reachable now: pass repo:"${name}" to list_md, read_md, history, show_commit and commit_edits. No reconfiguration is needed.\n` +
+      `Setting up an agent against it? agent_instructions({repo:"${name}"}) returns the block to paste into that agent's instructions.`;
   } else {
     out +=
       `\n\nThe repository exists but is EMPTY: its INDEX.md could not be written.\n${r.seedError}\n\n` +

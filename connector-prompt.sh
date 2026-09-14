@@ -7,8 +7,9 @@
 set -euo pipefail
 
 here="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-template="$here/AGENT-TEMPLATE.md"
-[ -f "$template" ] || { echo "AGENT-TEMPLATE.md not found next to this script" >&2; exit 1; }
+# The block lives in the server source, not a markdown file — src/instructions.ts says why.
+template="$here/src/instructions.ts"
+[ -f "$template" ] || { echo "src/instructions.ts not found under $here" >&2; exit 1; }
 
 repo="${1:-}"
 print_only=false
@@ -30,12 +31,18 @@ if ! printf '%s' "$repo" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9._-]*(/[A-Za-z0-9][A-
   exit 1
 fi
 
-# The prompt is the fenced block between the two --- rules, not the whole file: the notes below
-# it are for whoever installs this, and pasting them at an agent would just be noise.
-prompt="$(awk '/^```$/{ if (inblock) exit; if (started) { inblock=1; next } } /^---$/{ started=1 } inblock' "$template" \
-  | sed "s|{{REPO}}|$repo|g")"
+# The block is the template literal between the lines that open and close it, unescaped back
+# from TypeScript. The sed below understands \` and nothing else.
+prompt="$(awk '/^`;$/{ if (inblock) exit } inblock { print } /^const TEMPLATE = `$/{ inblock=1 }' "$template" \
+  | sed -e 's|\\`|`|g' -e "s|{{REPO}}|$repo|g")"
 
-[ -n "$prompt" ] || { echo "Could not extract the prompt block from AGENT-TEMPLATE.md" >&2; exit 1; }
+[ -n "$prompt" ] || { echo "Could not extract the block from src/instructions.ts" >&2; exit 1; }
+# No backslash survives a correct unescape, so one that did means the literal grew an escape this
+# script does not handle. Refuse: handing out a subtly wrong paste is worse than handing out none.
+if printf '%s' "$prompt" | grep -q '\\'; then
+  echo "src/instructions.ts uses an escape this script cannot unescape; update the sed above." >&2
+  exit 1
+fi
 
 if [ "$print_only" = true ]; then
   printf '%s\n' "$prompt"
