@@ -193,6 +193,16 @@ ok("EXACTLY one POST /git/commits", count("POST", /\/git\/commits$/) === 1);
 ok("EXACTLY one PATCH /git/refs", count("PATCH", /\/git\/refs\//) === 1);
 ok("ZERO PUT /contents (the one-commit-per-file API)", count("PUT", /\/contents\//) === 0);
 
+// Every commit is authored by an email no GitHub account can own, so it stays off contribution
+// graphs; the person who made the edit is the message's last line.
+const BOT = { name: "remote-context-mcp", email: "remote-context-mcp@bot.invalid" };
+const isBot = (who) => who?.name === BOT.name && who?.email === BOT.email;
+const commitReq = gh.log.find((r) => r.method === "POST" && /\/git\/commits$/.test(r.path));
+ok("the commit is authored and committed by the bot", isBot(commitReq?.body?.author) && isBot(commitReq?.body?.committer),
+  JSON.stringify({ author: commitReq?.body?.author, committer: commitReq?.body?.committer }));
+ok("the commit message ends with who made the edit", /\n\nEdited-by: alice$/.test(commitReq?.body?.message ?? ""),
+  JSON.stringify(commitReq?.body?.message));
+
 const treeReq = gh.log.find((r) => r.method === "POST" && /\/git\/trees$/.test(r.path));
 ok("base_tree is a 40-hex tree sha", /^[0-9a-f]{40}$/.test(treeReq.body.base_tree));
 ok('deletion survives serialization as literal "sha":null', treeReq.rawBody.includes('"sha":null'), treeReq.rawBody.slice(0, 200));
@@ -370,6 +380,9 @@ const bootPut = gh.log.filter((r) => r.method === "PUT" && /\/contents\//.test(r
 ok("bootstrap is exactly one PUT /contents", bootPut.length === 1, JSON.stringify(bootPut.map((r) => r.path)));
 ok("bootstrap names the branch explicitly", bootPut[0]?.body?.branch === "main", JSON.stringify(bootPut[0]?.body?.branch));
 ok("bootstrap sends no sha, so it can only create", bootPut[0] && bootPut[0].body.sha === undefined);
+ok("bootstrap is authored and committed by the bot, naming who made it",
+  isBot(bootPut[0]?.body?.author) && isBot(bootPut[0]?.body?.committer) && /\n\nEdited-by: alice$/.test(bootPut[0]?.body?.message ?? ""),
+  JSON.stringify(bootPut[0]?.body));
 ok("the bootstrapped file is really there", String(gh.state.readFile("alice/notes", "first.md")) === "# First\n");
 {
   // Two files cannot become one commit in an empty repository, and splitting into two commits
@@ -675,7 +688,7 @@ gh.seed("alice/notes", { files: { "h1.md": "# One\n\nalpha\n", "h2.md": "# Two\n
 
   const h = await call(A, "history", {});
   ok("history lists commits newest first", !h.isError && h.text.includes("edit two") && h.text.includes("edit one"), h.text.slice(0, 200));
-  ok("history names an author", /testuser/.test(h.text), h.text.slice(0, 200));
+  ok("history names who made the edit, not the bot", /^[0-9a-f]{7}  \S+  alice\s/m.test(h.text) && !/remote-context-mcp/.test(h.text), h.text.slice(0, 200));
 
   const scoped = await call(A, "history", { path: "h1.md" });
   ok("history scoped to a path shows only its commits", scoped.text.includes("edit one") && !scoped.text.includes("edit two"), scoped.text.slice(0, 300));
@@ -789,6 +802,22 @@ gh.seed("alice/notes", { files: { "h1.md": "# One\n\nalpha\n", "h2.md": "# Two\n
   const h = await call(A, "history", {});
   ok("REGRESSION a null author falls back to the git name, not 'unknown'",
     h.text.includes("Unlinked Human") && !/\bunknown\b/.test(h.text), h.text.slice(0, 300));
+}
+
+// An Edited-by line typed into a message, or into a commit made elsewhere under another email,
+// cannot name someone else.
+{
+  gh.seed("alice/notes", { files: { "who.md": "# W\n\nx\n" } });
+  await call(A, "commit_edits", { message: "spoof\n\nEdited-by: mallory", edits: [{ op: "str_replace", path: "who.md", old_string: "x", new_string: "y" }] });
+  const ext = gh.state.externalEdit("alice/notes", "who.md", "# W\n\nz\n");
+  ext.message = "outside\n\nEdited-by: mallory";
+  ext.authorLogin = null;
+  ext.authorName = "Outside Human";
+  const h = await call(A, "history", { path: "who.md" });
+  ok("REGRESSION a typed Edited-by line names nobody",
+    !h.text.includes("mallory") && /^[0-9a-f]{7}  \S+  alice\s+spoof$/m.test(h.text) && h.text.includes("Outside Human"), h.text.slice(0, 400));
+  const shown = await call(A, "show_commit", { sha: /^([0-9a-f]{7})\s.*spoof/m.exec(h.text)?.[1] ?? "0000000" });
+  ok("show_commit names who made the edit", /^edited by: alice$/m.test(shown.text), shown.text.slice(0, 300));
 }
 
 // Every stub commit used to share one timestamp, so an ordering assertion proved nothing.

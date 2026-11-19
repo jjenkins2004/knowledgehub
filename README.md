@@ -16,8 +16,8 @@ This is **not** a GitHub MCP passthrough. It exposes eight tools and nothing els
 | `overview` | One call to orient in a repository: its root `INDEX.md` verbatim plus every file path with its size. Read-only. |
 | `list_md` | Every .md file with byte size and git blob SHA, optionally with each file's heading outline. Read-only. |
 | `read_md` | One file's exact bytes — or several files in one call — each with its blob SHA and a heading outline with line ranges. Read-only. |
-| `history` | Recent commits — who authored each, when, and the message. Optional path filter. Read-only. |
-| `show_commit` | One commit's author, message, and per-file diff. Read-only. |
+| `history` | Recent commits — who made each, when, and the message. Optional path filter. Read-only. |
+| `show_commit` | One commit — who made it, the message, and per-file diff. Read-only. |
 | `commit_edits` | Applies an ordered list of edits and pushes them as **one** commit. The only tool that edits markdown. |
 | `create_repo` | Creates a repository and seeds it with its own `INDEX.md`. |
 | `agent_instructions` | The instruction block to paste at an agent that will work in one repository. Read-only. |
@@ -107,9 +107,12 @@ wrong write. The tree is deliberately **not** cached, for that reason.
 
 ### Who edited what
 
-Each person's own PAT is injected, so GitHub records the real human as the commit author — this
-is genuine git attribution, not anything the server synthesizes. `history` answers "who changed
-this file", `show_commit` shows the actual diff, and `git blame` works normally outside the app.
+Every commit is authored and committed by `remote-context-mcp <remote-context-mcp@bot.invalid>`,
+so connector edits stay off everyone's contribution graph. The
+person who made the edit is the `Edited-by: <USER<N>_NAME>` line that ends the message, and their
+own PAT still makes the push. `history` answers "who changed this file" from that line, and
+`show_commit` shows the actual diff. Outside the app, `git blame` and GitHub show the bot; the
+person is in the message.
 
 Two limits worth knowing. `history(path)` does not follow renames, so commits from before a
 rename are listed under the old path — same as `git log` without `--follow`. And a commit's
@@ -235,7 +238,7 @@ One numbered triple per person:
 | --- | --- |
 | `USER<N>_SECRET` | What that person types on the consent page. Identity is the secret. |
 | `USER<N>_PAT` | That person's GitHub PAT. Used only for their own requests, and the whole of their reach. |
-| `USER<N>_NAME` | Optional label, defaults to `user<N>`. Becomes the token `sub`. |
+| `USER<N>_NAME` | Optional label, defaults to `user<N>`. Becomes the token `sub` and the `Edited-by:` name on their commits. |
 
 That is the entire per-person configuration: a secret and a PAT. There is nothing else to set —
 every repository the PAT can see is reachable, and every call names the one it acts on.
@@ -262,7 +265,7 @@ Both people add the same URL; the secret each types binds their session to their
 npm install && npm run build
 npm run test:unit       # 98 assertions: scanner, edit ops, byte fidelity — no network
 
-# integration: 269 assertions against a stateful fake GitHub
+# integration: 274 assertions against a stateful fake GitHub
 USER1_NAME=alice USER1_SECRET=secret-alice USER1_PAT=pat-alice \
 USER2_NAME=bob   USER2_SECRET=secret-bob   USER2_PAT=pat-bob \
 USER3_NAME=frank USER3_SECRET=secret-frank USER3_PAT=pat-frank \

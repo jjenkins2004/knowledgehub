@@ -214,9 +214,9 @@ export const TOOLS = [
     name: "history",
     title: "Commit history",
     description:
-      "List recent commits, newest first, with who authored each one and when. Pass a path to get only the commits that touched " +
-      "that file. Read-only. Authors are real GitHub accounts, so this answers who changed what. Use show_commit with a sha from " +
-      "here to see the actual diff.",
+      "List recent commits, newest first, with who made each one and when. Pass a path to get only the commits that touched " +
+      "that file. Read-only. A commit made through this connector names the person who made the edit, and any other its GitHub " +
+      "account or git author name, so this answers who changed what. Use show_commit with a sha from here to see the actual diff.",
     inputSchema: {
       type: "object",
       properties: {
@@ -238,7 +238,7 @@ export const TOOLS = [
     name: "show_commit",
     title: "Show a commit diff",
     description:
-      "Show one commit: its author, date, full message, and the diff of every file it changed. Read-only. Take the sha from history().",
+      "Show one commit: who made it, its date, full message, and the diff of every file it changed. Read-only. Take the sha from history().",
     inputSchema: {
       type: "object",
       properties: {
@@ -540,7 +540,7 @@ async function callTool(user: User, name: string, args: Record<string, unknown>)
       .join("\n");
     let out =
       `${ctx.repo} on ${r.branch}${path ? ` — commits touching ${path}` : ""} (${r.commits.length}, newest first)\n\n` +
-      `sha      date        author                message\n${rows}\n\n` +
+      `sha      date        edited by             message\n${rows}\n\n` +
       `Use show_commit with a sha to see the diff.`;
     if (path) out += `\nNote: this follows the path as it is named now; commits from before a rename are listed under the old path.`;
     return text(capResult(out) + ledger(user.id));
@@ -548,7 +548,7 @@ async function callTool(user: User, name: string, args: Record<string, unknown>)
 
   if (name === "show_commit") {
     const c = await showCommit(ctx, str(args.sha, "sha"));
-    let out = `commit ${c.sha} in ${ctx.repo}\nauthor: ${c.author}${c.email ? ` <${c.email}>` : ""}\ndate:   ${c.date}\n\n${c.message}`;
+    let out = `commit ${c.sha} in ${ctx.repo}\nedited by: ${c.author}${c.email ? ` <${c.email}>` : ""}\ndate:      ${c.date}\n\n${c.message}`;
     if (c.messageClipped) out += `\n… message truncated`;
     out += "\n";
     if (!c.files.length) out += `\n(no file changes visible in this commit)`;

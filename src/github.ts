@@ -395,10 +395,29 @@ async function pooled<T, R>(items: T[], fn: (item: T, i: number) => Promise<R>, 
   return out;
 }
 
+/* ---------------- authorship ---------------- */
+
+/** The git author and committer of every commit this server makes. GitHub counts a commit toward
+    the account that owns its author email, and .invalid is a reserved domain no account can own,
+    so connector edits stay off everyone's contribution graph. The PAT still makes the push. */
+const BOT = { name: "remote-context-mcp", email: "remote-context-mcp@bot.invalid" };
+
+/** The authorship fields of every commit this server makes: BOT as author and committer, and the
+    person who made the edit on the message's last line, where editorOf reads it back. */
+const authored = (ctx: Ctx, message: string) => ({ message: `${message}\n\nEdited-by: ${ctx.id}`, author: BOT, committer: BOT });
+
+/** Who made a commit: the Edited-by line of a commit this server made, else its git author. Only
+    the last line of a commit authored with BOT's email counts, so an Edited-by line typed into the
+    message body, or into a commit made elsewhere under another email, cannot name someone else. */
+function editorOf(c: any): string {
+  const trailer = c?.commit?.author?.email === BOT.email && /\nEdited-by: (.+)\s*$/.exec(String(c?.commit?.message ?? ""));
+  // `author` is null whenever the commit email is not linked to a GitHub account — verified
+  // on ~19% of a large real repo's commits — so the fallback to the raw git name matters.
+  return (trailer && trailer[1]) || c?.author?.login || c?.commit?.author?.name || "unknown";
+}
+
 /* ---------------- history ---------------- */
 
-/** Commits are authored with each person's OWN PAT, so GitHub records the real human and
-    `who edited what` is genuine git attribution rather than anything this server invents. */
 export async function history(ctx: Ctx, path: string | undefined, limit: number) {
   const branch = await branchOf(ctx);
   const q = new URLSearchParams({ sha: branch, per_page: String(limit) });
@@ -413,9 +432,7 @@ export async function history(ctx: Ctx, path: string | undefined, limit: number)
   if (r.status !== 200) classify(ctx, r, "reading the commit history", true);
   const commits = (Array.isArray(r.body) ? r.body : []).map((c: any) => ({
     sha: String(c?.sha ?? ""),
-    // `author` is null whenever the commit email is not linked to a GitHub account — verified
-    // on ~19% of a large real repo's commits — so the fallback to the raw git name matters.
-    author: c?.author?.login || c?.commit?.author?.name || "unknown",
+    author: editorOf(c),
     date: c?.commit?.author?.date || "",
     message: String(c?.commit?.message ?? "").split("\n")[0],
   }));
@@ -471,8 +488,8 @@ export async function showCommit(ctx: Ctx, sha: string) {
 
   return {
     sha: resolved || sha,
-    author: r.body?.author?.login || r.body?.commit?.author?.name || "unknown",
-    email: r.body?.commit?.author?.email || "",
+    author: editorOf(r.body),
+    email: r.body?.commit?.author?.email === BOT.email ? "" : r.body?.commit?.author?.email || "",
     date: r.body?.commit?.author?.date || "",
     message: String(r.body?.commit?.message ?? "").slice(0, MESSAGE_CAP),
     messageClipped: String(r.body?.commit?.message ?? "").length > MESSAGE_CAP,
@@ -807,7 +824,7 @@ export async function commitEdits(ctx: Ctx, message: string, edits: Edit[]): Pro
 
     const newCommit = await gh(ctx, `/repos/${ctx.repo}/git/commits`, {
       method: "POST",
-      body: { message, tree: tree.body.sha, parents: [headSha] },
+      body: { ...authored(ctx, message), tree: tree.body.sha, parents: [headSha] },
     });
     if (newCommit.status !== 201) classify(ctx, newCommit, "creating the commit");
 
@@ -1008,7 +1025,7 @@ async function bootstrapEmptyRepo(ctx: Ctx, branch: string, message: string, edi
 
   const r = await gh(ctx, `/repos/${ctx.repo}/contents/${only.path.split("/").map(encodeURIComponent).join("/")}`, {
     method: "PUT",
-    body: { message, content: Buffer.from(content, "utf8").toString("base64"), branch },
+    body: { ...authored(ctx, message), content: Buffer.from(content, "utf8").toString("base64"), branch },
   });
   if (r.status === 422 && /sha/i.test(JSON.stringify(r.body || ""))) {
     bail(`${only.path} already exists in ${ctx.repo}, which was reported as empty. Nothing was committed; retry.`);

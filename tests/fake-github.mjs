@@ -217,6 +217,16 @@ function createStore() {
 
 // ---------------------------------------------------------------------- server
 
+/** Record the author a write request named. Real GitHub links an author email to the account that
+    owns it and sends author:null otherwise; no account here owns any email, so a named author is
+    always unlinked. With no author, GitHub uses the token's own account (authorLogin left unset). */
+const setAuthor = (commit, author) => {
+  if (!author) return;
+  commit.authorName = author.name;
+  commit.authorEmail = author.email;
+  commit.authorLogin = null;
+};
+
 export function startFakeGitHub({ port = 8899, host = "127.0.0.1" } = {}) {
   const state = createStore();
   const log = [];
@@ -410,7 +420,7 @@ export function startFakeGitHub({ port = 8899, host = "127.0.0.1" } = {}) {
         sha: c.sha,
         commit: {
           message: c.message,
-          author: { name: c.authorName || "Test User", email: "test@example.com", date: c.date || stamp(c) },
+          author: { name: c.authorName || "Test User", email: c.authorEmail || "test@example.com", date: c.date || stamp(c) },
         },
         // Real GitHub sends author:null when the commit email is not linked to an account.
         author: c.authorLogin === null ? null : { login: c.authorLogin || "testuser" },
@@ -459,6 +469,7 @@ export function startFakeGitHub({ port = 8899, host = "127.0.0.1" } = {}) {
       ]);
       const tree = state.putTree(merged);
       const commit = state.putCommit({ message: String(body?.message ?? ""), tree, parents: head ? [head.sha] : [] });
+      setAuthor(commit, body?.author);
       repo.refs.set(`heads/${branch}`, commit.sha);
       repo.empty = false;
       return json(res, 201, {
@@ -530,6 +541,7 @@ export function startFakeGitHub({ port = 8899, host = "127.0.0.1" } = {}) {
           if (!state.commits.has(p)) return unprocessable(res, "Parent commit does not exist");
         }
         const commit = state.putCommit({ message, tree, parents });
+        setAuthor(commit, body?.author);
         return json(res, 201, {
           sha: commit.sha,
           message: commit.message,
