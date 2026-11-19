@@ -162,13 +162,16 @@ export type Doc = {
 };
 
 function build(bom: string, lines: string[], eols: string[], eol: "\n" | "\r\n"): Doc {
+  const endedWithNewline = eols.length > 0 && eols[eols.length - 1] !== "";
   return {
     bom,
     eol,
     lines,
     eols,
-    text: lines.join("\n"),
-    endedWithNewline: eols.length > 0 && eols[eols.length - 1] !== "",
+    // The final newline belongs in the view: read_md shows it, so an old_string copied from the
+    // last line of a file can end with it.
+    text: lines.join("\n") + (endedWithNewline ? "\n" : ""),
+    endedWithNewline,
   };
 }
 
@@ -356,7 +359,8 @@ export function strReplace(
 /** Re-derive lines from an edited LF view, preserving the terminators of every line outside
     the touched range [firstLine, lastLine]. */
 function rebuild(doc: Doc, newText: string, firstLine: number, lastLine: number): Doc {
-  const newLines = newText.split("\n");
+  const endsWithNewline = newText.endsWith("\n");
+  const newLines = (endsWithNewline ? newText.slice(0, -1) : newText).split("\n");
   const headCount = firstLine;
   const tailCount = doc.lines.length - 1 - lastLine;
   const eols: string[] = [];
@@ -365,10 +369,9 @@ function rebuild(doc: Doc, newText: string, firstLine: number, lastLine: number)
     else if (i >= newLines.length - tailCount) eols.push(doc.eols[doc.lines.length - (newLines.length - i)]!);
     else eols.push(doc.eol);
   }
-  if (eols.length) {
-    const lastOld = doc.eols[doc.eols.length - 1] ?? "";
-    if (tailCount <= 0) eols[eols.length - 1] = lastOld;
-  }
+  // When an edited line ends the file, the edited text decides whether the file still ends in a
+  // newline: the old final terminator is kept, or doc.eol is used when the file had none.
+  if (tailCount <= 0 && newLines.length > headCount) eols[eols.length - 1] = endsWithNewline ? doc.eols[doc.eols.length - 1] || doc.eol : "";
   return build(doc.bom, newLines, eols, doc.eol);
 }
 

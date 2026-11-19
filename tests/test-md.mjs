@@ -100,6 +100,24 @@ ok("BOM is re-attached on write", sr("﻿# Title\nbody\n", "# Title", "# New", f
 ok("hard line break (two trailing spaces) survives", sr("line one  \nline two\n", "line two", "line 2", false).out === "line one  \nline 2\n");
 ok("missing trailing newline is not invented", sr("alpha\nbeta", "alpha", "ALPHA", false).out === "ALPHA\nbeta");
 
+// REGRESSION: the matching view dropped the file's final newline, so an old_string copied from the
+// last line of a file, newline included, never matched.
+ok("REGRESSION old_string may end with the file's final newline",
+  sr("# Log\n- a\n- last\n", "- last\n", "- last\n- next\n", false).out === "# Log\n- a\n- last\n- next\n");
+ok("REGRESSION replacing the final newline away is literal",
+  sr("a\nb\n", "b\n", "c", false).out === "a\nc");
+ok("REGRESSION CRLF file keeps CRLF when old_string ends at its final newline",
+  sr("a\r\nb\r\n", "b\r\n", "b\r\nc\r\n", false).out === "a\r\nb\r\nc\r\n");
+ok("REGRESSION deleting through end of file keeps the surviving last line's own terminator",
+  sr("x\na\r\nb", "b", "", false).out === "x\na\r\n" && sr("a\r\nb\n", "b\n", "", false).out === "a\r\n");
+ok("a file without a final newline does not match one",
+  threw(() => strReplace(parseDoc("a\nb"), "a.md", "b\n", "c\n", false)) !== null);
+{
+  const appended = editSection(parseDoc("# T\n\n## Notes\n- one\n"), "a.md", "Notes", "append", "- two\n").doc;
+  ok("REGRESSION str_replace can anchor on a line edit_section just appended at end of file",
+    render(strReplace(appended, "a.md", "- two\n", "- two\n- three\n", false).doc) === "# T\n\n## Notes\n- one\n- two\n- three\n");
+}
+
 // REGRESSION: a mixed-EOL file used to be rewritten wholesale to the majority ending.
 ok("REGRESSION mixed EOL: untouched CRLF line keeps its CRLF",
   sr("# T\nalpha\r\nbeta\ngamma\n", "gamma", "GAMMA", false).out === "# T\nalpha\r\nbeta\nGAMMA\n",

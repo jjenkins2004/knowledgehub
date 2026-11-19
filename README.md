@@ -260,7 +260,7 @@ Both people add the same URL; the secret each types binds their session to their
 
 ```bash
 npm install && npm run build
-npm run test:unit       # 92 assertions: scanner, edit ops, byte fidelity — no network
+npm run test:unit       # 98 assertions: scanner, edit ops, byte fidelity — no network
 
 # integration: 269 assertions against a stateful fake GitHub
 USER1_NAME=alice USER1_SECRET=secret-alice USER1_PAT=pat-alice \
