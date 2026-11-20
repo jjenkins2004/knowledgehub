@@ -1,4 +1,4 @@
-# md-github
+# remote-context
 
 A small MCP server that lets a **claude.ai custom connector** do surgical markdown edits across
 the GitHub repositories of one account, batching any number of changes into **exactly one commit**.
@@ -7,10 +7,10 @@ Claude authenticates with OAuth 2.1 + DCR (which the connector form requires). E
 consent secret selects their own GitHub PAT and their own account. Zero runtime dependencies, no
 database, all state in memory.
 
-This is **not** a GitHub MCP passthrough. It exposes eleven tools and nothing else. Three of them,
-`glob`, `grep` and `read`, are declared but answer "not built yet"; their results and how they
-are cut are specified in `docs/tool-interface.md`, and they replace `overview`, `list_md` and
-`read_md` once built.
+This is **not** a GitHub MCP passthrough. It exposes seven tools and nothing else. Four of them,
+`glob`, `grep`, `read` and `commit_edits`, are declared but answer "not built yet".
+`docs/tool-interface.md` specifies every tool's results and how they are cut, including the
+changes still to build in the other three.
 
 ## The tools
 
@@ -19,25 +19,13 @@ are cut are specified in `docs/tool-interface.md`, and they replace `overview`, 
 | `glob` | Not built yet. Finds files by path pattern. Read-only. |
 | `grep` | Not built yet. Searches file text with a regular expression. Read-only. |
 | `read` | Not built yet. Reads whole files, a line window or one section by heading. Read-only. |
-| `overview` | One call to orient in a repository: its root `INDEX.md` verbatim plus every file path with its size. Read-only. |
-| `list_md` | Every .md file with byte size and git blob SHA, optionally with each file's heading outline. Read-only. |
-| `read_md` | One file's exact bytes — or several files in one call — each with its blob SHA and a heading outline with line ranges. Read-only. |
 | `history` | Recent commits — who made each, when, and the message. Optional path filter. Read-only. |
 | `show_commit` | One commit — who made it, the message, and per-file diff. Read-only. |
-| `commit_edits` | Applies an ordered list of edits and pushes them as **one** commit. The only tool that edits markdown. |
-| `create_repo` | Creates a repository and seeds it with its own `INDEX.md`. |
-| `agent_instructions` | The instruction block to paste at an agent that will work in one repository. Read-only. |
+| `commit_edits` | Not built yet. Applies an ordered list of edits and pushes them as **one** commit. The only tool that edits markdown. |
+| `create_repo` | Creates a repository and seeds it with its own `INDEX.md`. Tagging it `remote-context` is not built yet. |
 
-Every tool except `create_repo` **requires** `repo` — a bare name (`"notes"`) or `"owner/name"`.
-Start a session with `overview(repo)`; it is the one call that tells you what is in there.
-
-`agent_instructions(repo)` returns the block to paste at an agent that will use this connector, so
-an agent can set up a project end to end: `create_repo` then `agent_instructions`. It touches the
-repository first and names the canonical `owner/name`, because the block is pasted into
-instructions that outlive the conversation that produced it — an unreachable repository is worth
-catching here rather than there. The block's text lives in `src/instructions.ts`, which is also
-what `./connector-prompt.sh <repo>` reads to copy the same words to the clipboard, and
-`AGENT-TEMPLATE.md` notes what the block deliberately leaves out.
+Every tool except `create_repo` **requires** `repo`: a bare name (`"notes"`) or `"owner/name"`.
+The model is pointed at the handshake's list, but any repository the PAT can see resolves.
 
 ## Many repositories, one connection
 
@@ -57,13 +45,14 @@ very next call with no redeploy.
 projects behind one connection there is no such thing as "the" repository, and every plausible
 fallback — the first one, the one configured at boot, the one touched last — is a way for an edit
 to land in the wrong project while every message still reads like success. A wrong-repo commit is
-also the one mistake here that `expect_sha` cannot catch, because the blob it guards is in a
+also the one mistake here that `sha` cannot catch, because the blob it guards is in a
 repository nobody is looking at.
 
 **The handshake lists only context repositories**: the ones carrying the `remote-context` GitHub
 topic among the 300 most recently pushed, so the model knows which notes exist before its first
 call. A repository opts in by being
-tagged (`gh repo edit owner/name --add-topic remote-context`), so there is no list to configure.
+tagged (`gh repo edit owner/name --add-topic remote-context`, or by `create_repo` once its
+tagging is built), so there is no list to configure.
 `handshakeFor` in `src/mcp.ts` builds the roster per person at connect time; its docstring says
 what goes out when GitHub is slow or failing. Nothing else lists repositories. Every other visible
 repository is used only to resolve a bare name, because a roster of everything a broadly-scoped
@@ -89,32 +78,9 @@ The PAT is the boundary. Scope it in GitHub, where it actually holds.
 ### Each repository documents itself
 
 There is deliberately **no cross-repository index file**. Each repository documents itself in its
-own root `INDEX.md`, which is the file `create_repo` seeds and the file this server feeds back into
-context. A registry in one repo would be a second place the truth lives, and it would go stale the
-first time someone renamed a project outside the connector.
-
-## Orienting: `overview`
-
-A session starts by calling `overview(repo)`. One round trip returns that repository's root
-`INDEX.md` verbatim — the router that says which file answers which question — plus every path in
-the repository with its size. On this project's own context repo that is 152 paths and ~7k tokens,
-after which the model knows where everything is and how big it is before fetching anything.
-
-Everything else follows from the router: `read_md({paths:[...]})` for the folder indexes it points
-at, `list_md({path_prefix, outline:true})` to narrow.
-
-Deliberately **not** inlined: the folder-level index files. One of them in this project's context
-repo is 66 KB — inlining them all would cost more than reading the files they describe.
-
-Nothing else ever attaches an index to a result. An earlier version appended the router to every
-tool result; a 13 KB index is ~3.5k tokens, so a ten-call session paid for one piece of information
-ten times. `overview` delivers it once, when asked, and nothing else ever attaches one.
-
-The index is read from the first of `INDEX.md`, `index.md`, `README.md` at the repository root,
-cached for two minutes, and **invalidated by any commit through this server** — so a router the
-model just rewrote is never read back stale. That cache and the name-resolution list are the only
-things this server caches: neither is ever a source of a blob SHA, so a stale one cannot cause a
-wrong write. The tree is deliberately **not** cached, for that reason.
+own root `INDEX.md`, which is the file `create_repo` seeds and the file the handshake sends the
+model to first. A registry in one repo would be a second place the truth lives, and it would go
+stale the first time someone renamed a project outside the connector.
 
 ### Who edited what
 
@@ -130,26 +96,15 @@ rename are listed under the old path — same as `git log` without `--follow`. A
 file list is paginated by GitHub at 300 files; the tool reports when it has hit that boundary
 rather than presenting a partial list as complete.
 
-### Reading several files at once
-
-`read_md` takes `paths: [...]` (up to 20) instead of `path`. Reading five folder indexes is then
-one round trip rather than five, and `max_bytes` becomes a budget shared across the batch and spent
-in the order given. The batch is deliberately **not** all-or-nothing: a path that does not exist
-reports its own error while the others still return. All-or-nothing is a property of `commit_edits`,
-where a partial result would be a corrupt repository; here it would only cost a round trip.
-
-`list_md` takes `outline: true` to show each file's headings without reading it. That is one read
-per file, so it is refused above 40 files and says how to narrow.
-
 ### Creating a repository
 
 `create_repo({name, overview})` creates the repository under the connection's owner and seeds it
 with an `INDEX.md` of `# <name>` plus the overview. The overview is meant to be the document a
 reader lands on first, not a one-line summary — it is that repository's router.
 
-Its two effects on GitHub — the repository, then its first commit — **cannot be one transaction**,
-so they are reported separately. If the seeding commit fails, the result says the repository exists
-and is empty, and names the exact `commit_edits` call that finishes the job. It does not delete the
+Its effects on GitHub — the repository, its `remote-context` tag once built, then its first
+commit — **cannot be one transaction**, so they are reported separately. If the seeding commit
+fails, the result says the repository exists and is empty, and names the exact `commit_edits` call that finishes the job. It does not delete the
 repository it just made: destroying a namespace to tidy up an error is a far worse failure than an
 empty repository.
 
@@ -175,14 +130,8 @@ in a *personal* account at all (only in an organization), and if it is limited t
 repositories it could not write to the new repository anyway — so multi-repo use wants
 **All repositories**. A 403 says exactly this instead of the generic contents message.
 
-`commit_edits` takes four operations:
-
-| op | Fields | Notes |
-| --- | --- | --- |
-| `write` | `path`, `content`, `mode` | `create` (default), `overwrite` (needs `expect_sha`), `append`. |
-| `str_replace` | `path`, `old_string`, `new_string`, `replace_all` | Exact byte match; must be unique unless `replace_all`. |
-| `edit_section` | `path`, `heading`, `mode`, `content` | `replace` / `append` / `prepend` / `delete` a section addressed by its heading. |
-| `delete` | `path`, `expect_sha` | Removes a file. |
+`commit_edits` takes three kinds of edit, told apart by their fields; `docs/tool-interface.md` gives
+each kind's fields and refusals.
 
 ### Why there is no start_commit / end_commit
 
@@ -194,37 +143,28 @@ the same conclusion.
 Instead there is **no staging area at all**. `commit_edits` is atomic — a whole batch of changes
 across many files, applied and pushed in one call, or nothing sent to GitHub whatsoever. The agent
 accumulates its plan in its own context (the one store a model reads reliably) and spends it in a
-single call. Every tool result ends with a standing line saying nothing is pending, so the belief
-that something is queued is refuted continuously rather than left to be discovered later.
+single call. A failed batch is not held either: the model sends its edits again.
 
 There is also **no auto-commit timer**, at any timeout. An idle timer publishes work nobody
 approved — a retracted deletion, a half-finished restructure. Zero unwanted commits is a designed
-property, not an omission. On shutdown the server logs what it is dropping and commits nothing.
-
-The one piece of retained state is **failure-only**: a batch that fails is held for 30 minutes as a
-`retry_ref` so a large batch need not be retyped from a context that may already have been
-compacted. It is announced on every subsequent result, it is cleared by any success, and it can
-never produce a success receipt. It is also bound to the repository it was authored against:
-replaying it into another one is refused, because those edits were built from text the other
-repository has never contained.
+property, not an omission. On shutdown the server commits nothing.
 
 ### Atomicity, precisely
 
 `commit_edits` runs two phases and the boundary is the guarantee.
 
-- **Plan** — validation, snapshot fetch, `expect_sha` checks, applying every op to in-memory
+- **Plan** — validation, snapshot fetch, `sha` checks, applying every edit to in-memory
   buffers. Any failure aborts here having issued only `GET`s. Not "rolled back": no mutative
-  request was ever sent. All failures in a batch are reported together, so a 12-op batch with 3
-  defects costs one turn rather than three.
+  request was ever sent. All failures in a batch are reported together, so a batch of 12 edits with
+  3 defects costs one turn rather than three.
 - **Execute** — three mutative requests (`POST /git/trees`, `POST /git/commits`,
   `PATCH /git/refs`) regardless of how many files changed. Only the final `PATCH` is observable.
 
 So after any call there are exactly two observable states: one commit exists, or the branch is
 byte-identical to before.
 
-`expect_sha` is required exactly where an operation destroys a whole file — `delete` and
-`write mode=overwrite`. You cannot wholesale replace or remove a file you never observed.
-`list_md` returns full blob SHAs, so a deletion never needs a content read.
+`sha` is required exactly where an edit replaces or deletes a whole file that exists. You cannot
+wholesale replace or remove a file whose current text you have not seen.
 
 ### Concurrency
 
@@ -276,7 +216,8 @@ Both people add the same URL; the secret each types binds their session to their
 npm install && npm run build
 npm run test:unit       # 98 assertions: scanner, edit ops, byte fidelity — no network
 
-# integration: 282 assertions against a stateful fake GitHub
+# integration against a stateful fake GitHub; fails for now, because it still calls
+# the removed tools and the ones not built yet
 USER1_NAME=alice USER1_SECRET=secret-alice USER1_PAT=pat-alice \
 USER2_NAME=bob   USER2_SECRET=secret-bob   USER2_PAT=pat-bob \
 USER3_NAME=frank USER3_SECRET=secret-frank USER3_PAT=pat-frank \
@@ -293,8 +234,7 @@ exactly one commit and zero `PUT /contents` calls, that a deletion survives seri
 literal `"sha":null`, that `force:false` appears on every ref update, that a failed batch leaves
 zero mutative requests, that a colleague's concurrent push is never clobbered, that a call naming
 one repository issues requests to no other, that `create_repo` produces exactly one commit in
-exactly the new repository and reports the account GitHub really created it under, and that a batch
-held after a failure cannot be replayed into a different repository.
+exactly the new repository and reports the account GitHub really created it under.
 
 ## Deploying
 
@@ -311,17 +251,13 @@ repo, not a CLI tarball upload.
 
 - The markdown scanner is a real CommonMark block scanner, not a `^#{1,6}` regex. Front matter's
   closing `---` is a legal setext H2 underline, so a naive scan invents a phantom heading named
-  after the last YAML line and an agent would edit straight into the front matter. Headings inside
-  fences, indented code, HTML blocks and blockquotes are correctly not addressable.
+  after the last YAML line, and `read` would list it in the outline and accept it as a `section`.
+  Headings inside fences, indented code, HTML blocks and blockquotes are correctly not addressable.
 - Byte fidelity is deliberate: CRLF files keep CRLF on untouched lines, a BOM is split off so a
   start-anchored `old_string` can match, and nothing is ever trimmed — two trailing spaces are a
   markdown hard line break.
-- `read_md` returns content **without** line-number gutters, because numbers next to text the model
-  is about to copy into `old_string` is exactly how a gutter ends up in the needle. Line numbers
-  appear only in outlines and error messages — places nothing is copied from.
-- A short file returned whole gets **no** outline. An outline is a map of a file you have not read;
-  printing one above the twelve lines it describes is noise. It reappears the moment the file is
-  long enough to page through, or the window is partial.
+- `read` returns content **without** line-number gutters, because numbers next to text the model
+  is about to copy into `old_string` is exactly how a gutter ends up in the needle.
 - A GitHub 401 is surfaced as tool-error text and never as an HTTP 401 from `/mcp`. The old proxy
   forwarded GitHub's `WWW-Authenticate`, which sent claude.ai to re-authenticate against GitHub and
   produced a reauth loop while the real problem — a dead PAT — stayed invisible.

@@ -1,22 +1,36 @@
-# Tool interface: glob, grep, read
+# Tool interface
 
 Status: interface only. The definitions models see (names, arguments, descriptions) are in
-`TOOLS` in `src/mcp.ts`, and the handlers answer "not built yet". This file specifies what the
-results look like and how they are cut, which the descriptions only summarize. When these three
-are built they replace `overview`, `list_md` and `read_md`. Examples below are shortened.
+`TOOLS` in `src/mcp.ts`. `glob`, `grep`, `read` and `commit_edits` answer "not built yet".
+`history`, `show_commit` and `create_repo` run their old code, and the changes this file gives
+for them are still to build. This file specifies what every result looks like and how it is cut,
+which the descriptions only summarize. Examples below are shortened.
 
-The design comes from three blind trials. Agents that saw only the handshake and these
-definitions ran 17 tasks over copies of the four context repos: facts deep in 60 to 140 KB
-files, questions worded unlike the notes, counts across a table, router-following, a question
-the notes cannot answer, and three edits. All 51 answers were correct and every edit applied on
-the first try. The changes between runs cut the slowest tasks from 6, 5 and 4 rounds of calls
-to 3.
+The design of `glob`, `grep` and `read` comes from three blind trials. Agents that saw only the
+handshake and these definitions ran 17 tasks over copies of the four context repos: facts deep in
+60 to 140 KB files, questions worded unlike the notes, counts across a table, router-following, a
+question the notes cannot answer, and three edits. All 51 answers were correct and every edit
+applied on the first try. The changes between runs cut the slowest tasks from 6, 5 and 4 rounds
+of calls to 3. The counts of past use below come from the 63 Claude Code sessions that used this
+connector before the redesign.
 
-## Result budget
+## Every tool
 
-Every result is cut to stay under the client's limit on one tool result. The number is not set
-yet; the trials used 20,000 characters, and three tasks lost a round to it. A cut result always
-says what was cut and how to narrow or continue.
+`repo` is required on every tool except `create_repo`: a name as the handshake lists it, bare or
+`owner/name`; any other repo the token can see also resolves.
+
+**Result budget: 60,000 characters.** Claude Code cuts an MCP tool result at 25,000 tokens by
+default and claude.ai at about 150,000 characters. Notes heavy with tables run near 3 characters
+a token, so 60,000 stays under both. The trials used 20,000, and three tasks lost a round to it.
+A cut result always says what was cut and how to narrow or continue. The old code in `history`
+and `show_commit` still cuts at 100,000.
+
+**Errors** name the path or repo and the next step, e.g.
+`companies/x.md does not exist in recruiting; find it with glob.` An error names GitHub only when
+the fix is in GitHub's settings, such as a token missing a permission. GitHub's own messages never
+reach the model bare: 10 of the 58 errors in past sessions were a lone `Not Found`.
+
+No result carries a footer.
 
 ## glob
 
@@ -92,14 +106,17 @@ The exact stored text, with no line numbers. Headers:
 The heading outline (`outline: ## Stages (5-10) · ## To do (11-79) · ...`) comes only with a
 read from line 1 of a file over 60 lines, not with later windows or section reads.
 
-`section` resolves the way `edit_section` does (literal text, a breadcrumb such as
-`BABA > Lean`, or `Notes#2`), then accepts the start of exactly one heading. A start that
-matches several is an error that lists them:
+`section` names a markdown heading: a `#` line, or a line underlined with `===` or `---`, never
+one inside a code block. It matches the heading's text with runs of spaces counted as one, and
+case ignored when nothing matches exactly; then a path such as `BABA > Lean` when the text repeats under
+different parents, or `Notes#2` for the second of two; then the start of exactly one heading. A
+start that matches several is an error that lists them:
 
     "SHEIN to production" matches 4 headings in decisions/settled/shein.md; pass more of the one you want:
       SHEIN to production — who builds what (2026-09-18, Josh proposed, Edward agreed) (line 95)
 
-A section includes its subsections.
+A section runs from its heading to the next heading of the same or a shallower level (an H2
+section ends at the next H2 or H1), so it includes its subsections.
 
 When the budget runs out, a file stops at a line boundary, unless the rest fits within 10% over
 the budget, and ends with:
@@ -112,13 +129,114 @@ folder `is a folder; list it with glob`, and the other paths still return.
 
 ## commit_edits
 
-Planned: the result shows each changed line after the edit. Today each operation gets a one-line
-note and no changed text; only str_replace and a section delete give a line number.
+One call is one commit: every edit applies, or nothing is saved. Edits apply in order, so a later
+edit to the same file sees the earlier one's result. Up to 100 edits, and every path ends in
+`.md`. An edit is one of three kinds, told apart by its fields:
+
+| Edit | Fields |
+| --- | --- |
+| Change text | `path`, `old_string`, `new_string`, optional `replace_all` |
+| Write a whole file | `path`, `content`, and `sha` when the file exists |
+| Delete a file | `path`, `delete: true`, `sha` |
+
+- `old_string` must appear exactly once unless `replace_all` is set. Text is added by repeating
+  the line it goes after in both `old_string` and `new_string`.
+- `sha` is the blob SHA that `read` or the last `commit_edits` result gave. Writing a whole file
+  that exists without it is refused, and so is a `sha` that no longer matches, so an edit never
+  replaces or deletes text the model has not seen. A `sha` for a file that does not exist is
+  refused too.
+- An edit with fields from two kinds, or a field no kind has, is refused. claude.ai doesn't enforce
+  the schema, so the server checks.
+
+Result:
+
+    recruiting: saved as 3f9c2a1 "Log Palantir onsite"
+
+    pipeline.md · blob <40 hex>
+      66: - **Wed 2026-11-18, 10:30-11:15 PST**: Palantir onsite, 4 rounds
+    companies/anduril.md · created · 41 lines · blob <40 hex>
+    notes.md · replaced · 120 lines · blob <40 hex>
+    old.md · deleted
+
+A file changed by text edits lists the lines those edits produced, numbered as the file now
+stands. The blob is the file's new SHA, so a later replace or delete needs no new read. When the
+changed lines do not fit the budget, a file ends with
+`… N more changed lines; read the file to see them`.
+
+A failure saves nothing and lists every edit that could not apply, so a batch with three defects
+costs one round:
+
+    recruiting: nothing was saved; 2 of 5 edits could not apply.
+    edits[1] pipeline.md: old_string is not in the file. Read the lines you mean and copy them exactly.
+    edits[3] notes.md: the file changed since it was read (its blob is now <40 hex>). Read it again.
+
+Other refusals read the same way:
+
+    edits[0] companies/anduril.md: the file already exists. Read it and pass its sha to replace it, or change it with old_string.
+    edits[2] pipeline.md: old_string appears 5 times (lines 12, 40, 66, 90, 131). Add lines around it so it matches once, or set replace_all.
+
+## history
+
+    recruiting: 3 commits touching pipeline.md, newest first
+
+    sha      date        edited by             message
+    3f9c2a1  2026-11-18  josh                  Log Palantir onsite
+
+    Use show_commit with a sha to see the diff.
+
+With a path, a last line notes that renames are not followed. Still to build: the header above,
+with the repo as the handshake lists it and no branch (the old code writes
+`owner/recruiting on main — commits touching pipeline.md`).
+
+## show_commit
+
+    commit <40 hex> in recruiting
+    edited by: josh
+    date:      2026-11-18T19:02:11Z
+
+    Log Palantir onsite
+
+    --- pipeline.md (modified, +1 -1) ---
+    @@ -66 +66 @@
+    -...
+    +...
+
+Still to build: the repo named as the handshake lists it, and notes that don't name GitHub. A
+commit whose file list was cut says `showing the first 300 of its changed files`, and a file with
+no diff says `no text diff (a binary file, a pure rename, or too large to diff)`.
+
+## create_repo
+
+Creates the repository in the account the token belongs to, tags it `remote-context` so the next
+chat's handshake lists it, and seeds `INDEX.md` with `# <name>` and the overview. The three
+changes cannot be one transaction, so each is reported:
+
+    Created owner/health (private), tagged remote-context.
+    Seeded INDEX.md in commit a1b2c3d.
+    Use repo: "health" with glob, grep, read and commit_edits.
+
+If tagging fails, the repo still exists, and the result says new chats won't list it until it is
+tagged. If seeding fails, the repo is empty and is not deleted, and the result gives the call
+that finishes it:
+
+    commit_edits({repo: "health", message: "Add INDEX.md", edits: [{path: "INDEX.md", content: "# health\n\n…"}]})
+
+Still to build: the tag, and a result without links or the branch.
+
+## Removed
+
+- `overview`, `list_md` and `read_md`: `glob`, `grep` and `read` cover them.
+- `agent_instructions`: no calls in past sessions, and the handshake carries what its block said.
+- `retry_ref` and the failed batch the server held for it: 23 `commit_edits` calls failed in
+  past sessions, and none was retried with it; the model sent the edits again.
+- The `PENDING: nothing…` line that ended every result. The `commit_edits` description already
+  says a file is unchanged until a commit SHA comes back.
+- `op`, `mode`, `edit_section` and appending: 308 of the 1,874 edits in past sessions were
+  appends, and each becomes a text edit that repeats the line the text goes after.
+- The note after three single-file commits in ten minutes: 503 of 562 calls already carried
+  several edits, and the handshake asks for one call per repo.
 
 ## Still open
 
-- `retry_ref`: offered on every failed commit in the audit of past sessions that used this
-  connector, and used zero times. Remove it, or let it replace one operation.
-- `agent_instructions`: remove it? The handshake carries what it was for.
-- Whether an error may name GitHub when the fix is there, such as a token missing a scope.
-- The result budget.
+- The handshake says "read its INDEX.md", but a repo's root index may be `index.md` or
+  `README.md`, and a `read` of `INDEX.md` there fails. Settle it when `read` is built.

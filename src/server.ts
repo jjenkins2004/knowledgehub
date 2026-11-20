@@ -1,7 +1,7 @@
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { createHash, createHmac, randomUUID, timingSafeEqual } from "node:crypto";
-import type { User } from "./github.js";
-import { handleMessage, onShutdown, sweep } from "./mcp.js";
+import { sweepCaches, type User } from "./github.js";
+import { handleMessage } from "./mcp.js";
 
 const PORT = Number(process.env.PORT || 3000);
 const JWT_SECRET = req("JWT_SECRET");
@@ -313,20 +313,14 @@ const server = createServer(async (rq, res) => {
   }
 });
 
-// purge expired auth codes, retained failed batches, and commit-cadence timestamps
+// purge expired auth codes and stale caches
 setInterval(() => {
   const now = Date.now();
   for (const [k, v] of codes) if (v.exp < now) codes.delete(k);
-  sweep();
+  sweepCaches(now);
 }, 60_000).unref();
 
-// Log what is being dropped. Deliberately commits nothing: an auto-commit on shutdown
-// would publish work nobody approved.
-for (const sig of ["SIGTERM", "SIGINT"] as const) {
-  process.on(sig, () => {
-    onShutdown();
-    process.exit(0);
-  });
-}
+// Node as PID 1 in the container ignores SIGTERM unless it has its own handler.
+for (const sig of ["SIGTERM", "SIGINT"] as const) process.on(sig, () => process.exit(0));
 
 server.listen(PORT, () => console.log(`listening on :${PORT} — ${users.map((u) => u.id).join(", ")}`));
