@@ -1,9 +1,7 @@
 // End-to-end: OAuth walk, then the MCP tool layer against a stateful fake GitHub.
 // Run the server first with GITHUB_API_URL pointed at 127.0.0.1:8899 (see README).
-import { execFileSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { fileURLToPath } from "node:url";
-import { startFakeGitHub } from "./fake-github.mjs";
+import { gitBlobSha, startFakeGitHub } from "./fake-github.mjs";
 
 const B = "http://127.0.0.1:8787";
 const b64 = (b) => b.toString("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
@@ -21,6 +19,8 @@ const ok = (n, c, extra = "") => {
 
 const gh = startFakeGitHub({ port: 8899 });
 await gh.ready;
+/** A file's blob sha as the fake stores it, standing in for the sha read returns. */
+const shaOf = (repo, path) => gitBlobSha(Buffer.from(gh.state.readFile(repo, path), "utf8"));
 
 const ALICE_MD = "# Guide\n\nintro\n\n## Install\n\nstep one\n\n## Usage\n\nrun it\n";
 gh.seed("alice/notes", { files: { "guide.md": ALICE_MD, "docs/old.md": "# Old\n\nbye\n", "README.txt": "not markdown\n" } });
@@ -94,8 +94,6 @@ async function rpc(token, method, params) {
   });
   return { status: res.status, body: res.status === 202 ? null : await res.json(), headers: res.headers };
 }
-// Every tool result must carry the standing ledger line — asserted centrally so none can skip it.
-let ledgerMisses = 0;
 let rosterMisses = 0;
 // `repo` is required on every tool. The assertions below are about edit semantics rather than
 // repo resolution, so this fills it in per identity; omitting it is tested explicitly further
@@ -106,7 +104,6 @@ async function call(token, name, args) {
   if (name !== "create_repo" && args?.repo === undefined) args = { repo: repoOf.get(token) ?? "notes", ...args };
   const r = await rpc(token, "tools/call", { name, arguments: args });
   const t = r.body?.result?.content?.[0]?.text ?? "";
-  if (!t.includes("PENDING:")) ledgerMisses++;
   if (/\bREPOS\b/.test(t)) rosterMisses++;
   return { text: t, isError: !!r.body?.result?.isError, raw: r.body };
 }
@@ -161,7 +158,7 @@ ok("notification answers 202 with an empty body", notif.status === 202 && (await
 ok("ping returns an empty result", (await rpc(A, "ping", {})).body.result && Object.keys((await rpc(A, "ping", {})).body.result).length === 0);
 ok("unknown method is -32601", (await rpc(A, "nope/nope", {})).body.error?.code === -32601);
 ok("unknown tool is a protocol error -32602", (await rpc(A, "tools/call", { name: "delete_repo", arguments: {} })).body.error?.code === -32602);
-ok("tools/call with no arguments does not crash", !(await rpc(A, "tools/call", { name: "list_md" })).body.error);
+ok("tools/call with no arguments does not crash", !(await rpc(A, "tools/call", { name: "history" })).body.error);
 ok("GET /mcp is 405", (await fetch(`${B}/mcp`, { headers: { authorization: `Bearer ${A}` } })).status === 405);
 ok("DELETE /mcp is 405", (await fetch(`${B}/mcp`, { method: "DELETE", headers: { authorization: `Bearer ${A}` } })).status === 405);
 
@@ -169,7 +166,7 @@ const list = (await rpc(A, "tools/list", {})).body.result.tools;
 const names = list.map((t) => t.name).sort();
 const TOOLS_BY_NAME = Object.fromEntries(list.map((t) => [t.name, t]));
 ok("EXACTLY the intended tools are exposed, no GitHub passthrough",
-  JSON.stringify(names) === JSON.stringify(["agent_instructions", "commit_edits", "create_repo", "glob", "grep", "history", "list_md", "overview", "read", "read_md", "show_commit"]), JSON.stringify(names));
+  JSON.stringify(names) === JSON.stringify(["commit_edits", "create_repo", "glob", "grep", "history", "read", "show_commit"]), JSON.stringify(names));
 for (const t of ["glob", "grep", "read"]) {
   const stub = await call(A, t, { pattern: "x", paths: ["guide.md"] });
   ok(`${t} is declared but answers that it is not built yet`, stub.isError && /not built yet/.test(stub.text), stub.text.slice(0, 200));
@@ -177,22 +174,8 @@ for (const t of ["glob", "grep", "read"]) {
 ok("every tool has a title, object schema and annotations",
   list.every((t) => t.title && t.inputSchema?.type === "object" && t.inputSchema.additionalProperties === false && t.annotations));
 ok("reads are readOnlyHint, commit_edits is destructiveHint",
-  list.find((t) => t.name === "list_md").annotations.readOnlyHint === true &&
-  list.find((t) => t.name === "read_md").annotations.readOnlyHint === true &&
-  list.find((t) => t.name === "commit_edits").annotations.destructiveHint === true);
-
-/* ---------------- reads ---------------- */
-
-const listed = await call(A, "list_md", {});
-ok("list_md returns 40-hex blob shas", /\b[0-9a-f]{40}\b/.test(listed.text));
-ok("list_md filters to .md only", listed.text.includes("guide.md") && listed.text.includes("docs/old.md") && !listed.text.includes("README.txt"));
-
-const read = await call(A, "read_md", { path: "guide.md" });
-const guideSha = /blob sha: ([0-9a-f]{40})/.exec(read.text)[1];
-// guide.md is 9 lines, so its outline is suppressed as redundant — the headings are right there
-// in the content. The outline's two directions are asserted on their own further down.
-ok("read_md returns the blob sha", !!guideSha && read.text.includes("## Install"), read.text.slice(0, 200));
-ok("read_md content has no line-number gutters", read.text.includes("\n# Guide\n") && !/^\s*\d+\t/m.test(read.text.split("--- content")[1]));
+  ["glob", "grep", "read", "history", "show_commit"].every((n) => TOOLS_BY_NAME[n].annotations.readOnlyHint === true) &&
+  TOOLS_BY_NAME.commit_edits.annotations.destructiveHint === true);
 
 /* ---------------- path validation: never touches the network ---------------- */
 
@@ -201,7 +184,7 @@ for (const [label, path] of [
   ["empty segment", "docs//x.md"], ["backslash", "docs\\x.md"],
 ]) {
   gh.reset();
-  const r = await call(A, "commit_edits", { message: "m", edits: [{ op: "write", path, content: "x" }] });
+  const r = await call(A, "commit_edits", { message: "m", edits: [{ path, content: "x" }] });
   ok(`rejects ${label} with zero network calls`, r.isError && gh.log.length === 0, `${r.text} | log=${gh.log.length}`);
 }
 
@@ -211,13 +194,13 @@ gh.reset();
 const batch = await call(A, "commit_edits", {
   message: "docs: restructure",
   edits: [
-    { op: "str_replace", path: "guide.md", old_string: "step one", new_string: "step 1" },
-    { op: "edit_section", path: "guide.md", heading: "Usage", mode: "replace", content: "run it fast" },
-    { op: "write", path: "new.md", content: "# New\n\nfresh\n" },
-    { op: "delete", path: "docs/old.md", expect_sha: /([0-9a-f]{40})\s+\d+\s+docs\/old\.md/.exec(listed.text)[1] },
+    { path: "guide.md", old_string: "step one", new_string: "step 1" },
+    { path: "guide.md", old_string: "run it\n", new_string: "run it fast\n" },
+    { path: "new.md", content: "# New\n\nfresh\n" },
+    { path: "docs/old.md", delete: true, sha: shaOf("alice/notes", "docs/old.md") },
   ],
 });
-ok("a 4-op batch across 3 files succeeds", !batch.isError, batch.text);
+ok("a 4-edit batch across 3 files succeeds", !batch.isError, batch.text);
 const count = (m, p) => gh.log.filter((r) => r.method === m && p.test(r.path)).length;
 ok("EXACTLY one POST /git/trees", count("POST", /\/git\/trees$/) === 1, String(count("POST", /\/git\/trees$/)));
 ok("EXACTLY one POST /git/commits", count("POST", /\/git\/commits$/) === 1);
@@ -241,17 +224,26 @@ ok("every tree entry is a blob with a full path", treeReq.body.tree.every((e) =>
 ok("no entry carries both sha and content", treeReq.body.tree.every((e) => !(e.sha != null && e.content != null)));
 ok("force:false on every ref update", gh.log.filter((r) => r.method === "PATCH").every((r) => r.body.force === false));
 
-const after = await call(A, "read_md", { path: "guide.md" });
-ok("read-back shows the str_replace landed", after.text.includes("step 1"));
-ok("read-back shows the section replace landed", after.text.includes("run it fast"));
-ok("read-back shows the created file", !(await call(A, "read_md", { path: "new.md" })).isError);
-ok("read-back shows the deletion", (await call(A, "read_md", { path: "docs/old.md" })).isError);
+const after = String(gh.state.readFile("alice/notes", "guide.md"));
+ok("both text edits landed", after.includes("step 1") && after.includes("run it fast"), after);
+ok("the created file landed", gh.state.readFile("alice/notes", "new.md") === "# New\n\nfresh\n");
+ok("the deletion landed", gh.state.readFile("alice/notes", "docs/old.md") === undefined);
+
+// The result is the receipt: each file's new blob, and the lines the text edits produced.
+ok("the result names the repo, the commit and its message", /^notes: saved as [0-9a-f]{7} "docs: restructure"$/m.test(batch.text), batch.text);
+ok("an edited file shows its counts and its new blob",
+  batch.text.includes(`guide.md · +2 -2 · blob ${shaOf("alice/notes", "guide.md")}`), batch.text);
+ok("and each line its edits produced, numbered as the file now stands",
+  /^  7: step 1$/m.test(batch.text) && /^  11: run it fast$/m.test(batch.text), batch.text);
+ok("a created file shows its line count and blob",
+  batch.text.includes(`new.md · created · 3 lines · blob ${shaOf("alice/notes", "new.md")}`), batch.text);
+ok("a deleted file says so", /^docs\/old\.md · deleted$/m.test(batch.text), batch.text);
 
 /* ---------------- per-user isolation ---------------- */
 
 gh.reset();
-await call(A, "list_md", {});
-await call(BK, "list_md", {});
+await call(A, "history", {});
+await call(BK, "history", {});
 const aliceReqs = gh.log.filter((r) => r.authorization === "Bearer pat-alice");
 const bobReqs = gh.log.filter((r) => r.authorization === "Bearer pat-bob");
 // startsWith, not includes-with-trailing-slash: the repo-metadata call is /repos/o/r exactly.
@@ -274,72 +266,74 @@ gh.reset();
 const multi = await call(A, "commit_edits", {
   message: "bad batch",
   edits: [
-    { op: "str_replace", path: "guide.md", old_string: "definitely not present", new_string: "x" },
-    { op: "write", path: "guide.md", content: "clobber" },
-    { op: "delete", path: "docs/gone.md", expect_sha: "0".repeat(40) },
+    { path: "guide.md", old_string: "definitely not present", new_string: "x" },
+    { path: "guide.md", content: "clobber" },
+    { path: "docs/gone.md", delete: true, sha: "0".repeat(40) },
   ],
 });
-ok("a batch with 3 bad ops fails", multi.isError);
+ok("a batch with 3 bad edits fails", multi.isError);
 ok("all three failures are reported at once",
   multi.text.includes("edits[0]") && multi.text.includes("edits[1]") && multi.text.includes("edits[2]"), multi.text);
 ok("a failed batch issues ZERO mutative requests",
   gh.log.every((r) => r.method === "GET"), gh.log.filter((r) => r.method !== "GET").map((r) => r.method + " " + r.path).join(","));
-
-const retryRef = /retry_ref (r_[0-9a-f]{6})/.exec(multi.text)?.[1];
-ok("a failed batch is retained as a retry_ref", !!retryRef, multi.text.slice(-200));
-const nagged = await call(A, "list_md", {});
-ok("the retained failure is announced on later results", nagged.text.includes(retryRef));
-ok("bob never sees alice's retained failure", !(await call(BK, "list_md", {})).text.includes(retryRef));
-ok("supplying both edits and retry_ref is an error",
-  (await call(A, "commit_edits", { message: "m", retry_ref: retryRef, edits: [{ op: "write", path: "x.md", content: "y" }] })).isError);
-ok("an unknown retry_ref is an error", (await call(A, "commit_edits", { message: "m", retry_ref: "r_000000" })).isError);
+ok("the failure says nothing was saved and how many edits failed", /^Nothing was saved; 3 of 3 edits could not apply\./.test(multi.text), multi.text);
+ok("a whole write over an existing file without its sha says to read it",
+  /edits\[1\] guide\.md: guide\.md already exists\. Read it and pass its sha/.test(multi.text), multi.text);
+ok("deleting a file that does not exist says so", /edits\[2\] docs\/gone\.md: .*nothing to delete/.test(multi.text), multi.text);
 
 const amb = await call(A, "commit_edits", {
-  message: "m", edits: [{ op: "str_replace", path: "guide.md", old_string: "\n", new_string: "\n\n" }],
+  message: "m", edits: [{ path: "guide.md", old_string: "\n", new_string: "\n\n" }],
 });
 ok("an ambiguous anchor names both remedies",
   amb.isError && amb.text.includes("more surrounding context") && amb.text.includes("replace_all=true"), amb.text);
 
-/* ---------------- the expect_sha invariant ---------------- */
+/* ---------------- the sha invariant ---------------- */
 
-const gsha = /blob sha: ([0-9a-f]{40})/.exec((await call(A, "read_md", { path: "guide.md" })).text)[1];
+const gsha = shaOf("alice/notes", "guide.md");
 gh.reset();
-ok("write mode=overwrite without expect_sha is rejected",
-  (await call(A, "commit_edits", { message: "m", edits: [{ op: "write", path: "guide.md", content: "x", mode: "overwrite" }] })).isError);
-ok("delete without expect_sha is rejected",
-  (await call(A, "commit_edits", { message: "m", edits: [{ op: "delete", path: "guide.md" }] })).isError);
-ok("a stale expect_sha is rejected before any POST",
-  (await call(A, "commit_edits", { message: "m", edits: [{ op: "delete", path: "guide.md", expect_sha: "a".repeat(40) }] })).isError &&
+ok("writing a whole existing file without its sha is rejected",
+  (await call(A, "commit_edits", { message: "m", edits: [{ path: "guide.md", content: "x" }] })).isError);
+ok("delete without sha is rejected",
+  (await call(A, "commit_edits", { message: "m", edits: [{ path: "guide.md", delete: true }] })).isError);
+ok("a stale sha is rejected before any POST",
+  (await call(A, "commit_edits", { message: "m", edits: [{ path: "guide.md", delete: true, sha: "a".repeat(40) }] })).isError &&
   gh.log.every((r) => r.method === "GET"));
+ok("a sha for a file that does not exist is rejected",
+  (await call(A, "commit_edits", { message: "m", edits: [{ path: "ghost.md", content: "x", sha: gsha }] })).isError);
 
 // The judge's constructed attack: delete-then-create as a blind overwrite.
 gh.reset();
 const attack = await call(A, "commit_edits", {
   message: "attack",
-  edits: [{ op: "delete", path: "guide.md", expect_sha: "b".repeat(40) }, { op: "write", path: "guide.md", content: "OWNED" }],
+  edits: [{ path: "guide.md", delete: true, sha: "b".repeat(40) }, { path: "guide.md", content: "OWNED" }],
 });
-ok("delete-then-create is refused when the delete's expect_sha is stale", attack.isError && gh.log.every((r) => r.method === "GET"));
+ok("delete-then-create is refused when the delete's sha is stale", attack.isError && gh.log.every((r) => r.method === "GET"));
 const legit = await call(A, "commit_edits", {
   message: "legit replace",
-  edits: [{ op: "delete", path: "guide.md", expect_sha: gsha }, { op: "write", path: "guide.md", content: "# Replaced\n" }],
+  edits: [{ path: "guide.md", delete: true, sha: gsha }, { path: "guide.md", content: "# Replaced\n" }],
 });
-ok("delete-then-create succeeds with a correct expect_sha", !legit.isError, legit.text);
-ok("delete-then-create leaves the file present with new content",
-  (await call(A, "read_md", { path: "guide.md" })).text.includes("# Replaced"));
+ok("delete-then-create succeeds with a correct sha", !legit.isError, legit.text);
+ok("delete-then-create leaves the file present with new content", gh.state.readFile("alice/notes", "guide.md") === "# Replaced\n");
+
+const replaced = await call(A, "commit_edits", {
+  message: "replace whole", edits: [{ path: "guide.md", content: "# Replaced again\n\nbody\n", sha: shaOf("alice/notes", "guide.md") }],
+});
+const blob = /^guide\.md · replaced · 3 lines · blob ([0-9a-f]{40})$/m.exec(replaced.text)?.[1];
+ok("a whole write with the sha replaces the file and says so", !replaced.isError && blob === shaOf("alice/notes", "guide.md"), replaced.text);
+const chained = await call(A, "commit_edits", { message: "again", edits: [{ path: "guide.md", content: "# Third\n", sha: blob }] });
+ok("the blob a result gives works as the next edit's sha, with no read between", !chained.isError, chained.text);
 
 /* ---------------- the silent-clobber attack ---------------- */
 
 gh.seed("alice/notes", { files: { "race.md": "# Race\n\nalpha\n" } });
-const stale = await call(A, "read_md", { path: "race.md" });
-ok("baseline read of the race file", stale.text.includes("alpha"));
 gh.state.externalEdit("alice/notes", "race.md", "# Race\n\nBETA\n"); // a colleague pushes
 const clobber = await call(A, "commit_edits", {
-  message: "m", edits: [{ op: "str_replace", path: "race.md", old_string: "alpha", new_string: "gamma" }],
+  message: "m", edits: [{ path: "race.md", old_string: "alpha", new_string: "gamma" }],
 });
 ok("an anchor that vanished upstream fails instead of clobbering", clobber.isError, clobber.text);
 ok("the colleague's content survives", gh.state.readFile("alice/notes", "race.md").toString().includes("BETA"));
 const rebased = await call(A, "commit_edits", {
-  message: "m", edits: [{ op: "str_replace", path: "race.md", old_string: "BETA", new_string: "GAMMA" }],
+  message: "m", edits: [{ path: "race.md", old_string: "BETA", new_string: "GAMMA" }],
 });
 ok("an anchor present in the NEW bytes commits against them", !rebased.isError, rebased.text);
 
@@ -347,18 +341,18 @@ ok("an anchor present in the NEW bytes commits against them", !rebased.isError, 
 
 gh.reset();
 const noop = await call(A, "commit_edits", {
-  message: "m", edits: [{ op: "str_replace", path: "race.md", old_string: "GAMMA", new_string: "GAMMA " }],
+  message: "m", edits: [{ path: "race.md", old_string: "GAMMA", new_string: "GAMMA " }],
 });
 const noop2 = await call(A, "commit_edits", {
-  message: "m", edits: [{ op: "write", path: "tmp.md", content: "x\n" }, { op: "delete", path: "tmp.md", expect_sha: "c".repeat(40) }],
+  message: "m", edits: [{ path: "tmp.md", content: "x\n" }, { path: "tmp.md", delete: true, sha: "c".repeat(40) }],
 });
-ok("create-then-delete in one batch does not commit", noop2.isError || !/Committed/.test(noop2.text));
+ok("create-then-delete in one batch does not commit", noop2.isError || !/saved as/.test(noop2.text));
 
 /* ---------------- conflict handling ---------------- */
 
 gh.reset();
 gh.fault("422-once", { thenAdvanceHeadWith: { repo: "alice/notes", path: "unrelated.md", content: "# Unrelated\n" } });
-const raced = await call(A, "commit_edits", { message: "after race", edits: [{ op: "write", path: "afterrace.md", content: "# After\n" }] });
+const raced = await call(A, "commit_edits", { message: "after race", edits: [{ path: "afterrace.md", content: "# After\n" }] });
 ok("a collision on an untouched file re-plans and succeeds", !raced.isError, raced.text);
 ok("the retry re-reads the ref rather than reusing a cached tree",
   gh.log.filter((r) => r.method === "GET" && /\/git\/ref\//.test(r.path)).length >= 2);
@@ -369,7 +363,7 @@ ok("the colleague's file survives the retry", !!gh.state.readFile("alice/notes",
 
 gh.reset();
 gh.fault("403-protected");
-const prot = await call(A, "commit_edits", { message: "m", edits: [{ op: "write", path: "prot.md", content: "# P\n" }] });
+const prot = await call(A, "commit_edits", { message: "m", edits: [{ path: "prot.md", content: "# P\n" }] });
 ok("branch protection is not treated as a collision", prot.isError && /pull request/i.test(prot.text), prot.text);
 ok("branch protection does not retry", gh.log.filter((r) => r.method === "PATCH").length === 1);
 
@@ -379,28 +373,30 @@ ok("branch protection does not retry", gh.log.filter((r) => r.method === "PATCH"
 // PREVIOUS head sees superseded blobs, and a file created moments ago reads as "not present".
 gh.seed("alice/notes", { files: { "seq.md": "# Seq\n\nbody\n" } });
 gh.reset();
-const first = await call(A, "commit_edits", { message: "one", edits: [{ op: "write", path: "seq2.md", content: "# Two\n\nx\n" }] });
+const first = await call(A, "commit_edits", { message: "one", edits: [{ path: "seq2.md", content: "# Two\n\nx\n" }] });
 ok("first commit in a sequence lands", !first.isError, first.text);
 gh.fault("stale-ref", { times: 2 });
 const second = await call(A, "commit_edits", {
-  message: "two", edits: [{ op: "str_replace", path: "seq2.md", old_string: "x", new_string: "y" }],
+  message: "two", edits: [{ path: "seq2.md", old_string: "x", new_string: "y" }],
 });
 ok("an edit right after a commit survives a stale ref read", !second.isError, second.text);
 ok("the stale ref was retried rather than trusted",
   gh.log.filter((r) => r.method === "GET" && /\/git\/ref\//.test(r.path)).length >= 3);
 ok("the follow-up edit actually landed", gh.state.readFile("alice/notes", "seq2.md").toString().includes("y"));
 
-const sdel = /blob sha: ([0-9a-f]{40})/.exec((await call(A, "read_md", { path: "seq2.md" })).text)[1];
+const sdel = /^seq2\.md · \+1 -1 · blob ([0-9a-f]{40})$/m.exec(second.text)?.[1];
 gh.fault("stale-ref", { times: 2 });
 ok("a delete right after a commit is not spuriously rejected",
-  !(await call(A, "commit_edits", { message: "three", edits: [{ op: "delete", path: "seq2.md", expect_sha: sdel }] })).isError);
+  !(await call(A, "commit_edits", { message: "three", edits: [{ path: "seq2.md", delete: true, sha: sdel }] })).isError);
 
 /* ---------------- empty repo bootstrap ---------------- */
 
 gh.seed("alice/notes", { files: {} });
 gh.reset();
-const boot = await call(A, "commit_edits", { message: "init", edits: [{ op: "write", path: "first.md", content: "# First\n" }] });
+const boot = await call(A, "commit_edits", { message: "init", edits: [{ path: "first.md", content: "# First\n" }] });
 ok("an empty repo bootstraps", !boot.isError, boot.text);
+ok("the bootstrap result reports the created file and its blob",
+  boot.text.includes(`first.md · created · 1 line · blob ${shaOf("alice/notes", "first.md")}`), boot.text);
 // A repository with no commits cannot be written through the git-data API at all — real GitHub
 // answers 409 to blobs, trees and commits alike. PUT /contents is the only endpoint that works,
 // and it is used here and NOWHERE else.
@@ -421,28 +417,25 @@ ok("the bootstrapped file is really there", String(gh.state.readFile("alice/note
   gh.seed("alice/notes", { files: {} });
   const two = await call(A, "commit_edits", {
     message: "init", edits: [
-      { op: "write", path: "a.md", content: "# A\n" },
-      { op: "write", path: "b.md", content: "# B\n" },
+      { path: "a.md", content: "# A\n" },
+      { path: "b.md", content: "# B\n" },
     ],
   });
   ok("a multi-file batch into an empty repo is refused, not split",
-    two.isError && /only a single-file create can start it off/.test(two.text), two.text.slice(0, 300));
-  ok("and the refusal says how many ops remain", /remaining 1 operation/.test(two.text), two.text.slice(0, 300));
+    two.isError && /its first save can only create one file/.test(two.text), two.text.slice(0, 300));
+  ok("and the refusal says how many edits remain", /the other 1 edit\(s\)/.test(two.text), two.text.slice(0, 300));
   ok("nothing was written", !gh.state.readFile("alice/notes", "a.md") && !gh.state.readFile("alice/notes", "b.md"));
-  const listEmpty = await call(A, "list_md", {});
-  ok("listing an empty repo is 'no files', not an error",
-    !listEmpty.isError && /No \.md files/.test(listEmpty.text), listEmpty.text.slice(0, 200));
 }
 
 /* ---------------- byte fidelity through the tool surface ---------------- */
 
 gh.seed("alice/notes", { files: { "crlf.md": "# T\r\nalpha\r\nbeta\r\n", "hard.md": "line one  \nline two\n" } });
 gh.reset();
-await call(A, "commit_edits", { message: "m", edits: [{ op: "str_replace", path: "crlf.md", old_string: "alpha", new_string: "ALPHA" }] });
+await call(A, "commit_edits", { message: "m", edits: [{ path: "crlf.md", old_string: "alpha", new_string: "ALPHA" }] });
 ok("a CRLF file keeps CRLF on untouched lines",
   gh.state.readFile("alice/notes", "crlf.md").toString() === "# T\r\nALPHA\r\nbeta\r\n",
   JSON.stringify(gh.state.readFile("alice/notes", "crlf.md").toString()));
-await call(A, "commit_edits", { message: "m", edits: [{ op: "str_replace", path: "hard.md", old_string: "line two", new_string: "line 2" }] });
+await call(A, "commit_edits", { message: "m", edits: [{ path: "hard.md", old_string: "line two", new_string: "line 2" }] });
 ok("markdown hard line breaks (two trailing spaces) survive",
   gh.state.readFile("alice/notes", "hard.md").toString() === "line one  \nline 2\n");
 
@@ -450,31 +443,43 @@ ok("markdown hard line breaks (two trailing spaces) survive",
 
 gh.seed("alice/notes", { files: { "fence.md": "# T\n\nbody\n", "fm.md": "---\ntitle: x\n---\n\n# T\n\nbody\n" } });
 ok("an edit that leaves an unclosed fence is rejected",
-  (await call(A, "commit_edits", { message: "m", edits: [{ op: "write", path: "fence.md", mode: "append", content: "```js\nlet x = 1\n" }] })).isError);
+  (await call(A, "commit_edits", { message: "m", edits: [{ path: "fence.md", old_string: "body\n", new_string: "body\n```js\nlet x = 1\n" }] })).isError);
 ok("an edit that destroys front matter is rejected",
-  (await call(A, "commit_edits", { message: "m", edits: [{ op: "str_replace", path: "fm.md", old_string: "---\ntitle: x\n---\n\n", new_string: "" }] })).isError);
+  (await call(A, "commit_edits", { message: "m", edits: [{ path: "fm.md", old_string: "---\ntitle: x\n---\n\n", new_string: "" }] })).isError);
 
-/* ---------------- markdown addressing through the tool surface ---------------- */
+/* ---------------- what each kind of edit takes ---------------- */
 
-gh.seed("alice/notes", { files: {
-  "dup.md": "# Guide\n\n## Install\n\n### Notes\na\n\n## Appendix\n\n### Notes\nb\n",
-  "fenced.md": "# A\n\n```\n## Fake\n```\n\n## Real\nx\n",
-} });
-const dupErr = await call(A, "commit_edits", { message: "m", edits: [{ op: "edit_section", path: "dup.md", heading: "Notes", mode: "replace", content: "x" }] });
-ok("a duplicate heading is an error listing both candidates",
-  dupErr.isError && dupErr.text.includes("Guide > Install > Notes") && dupErr.text.includes("Guide > Appendix > Notes"), dupErr.text);
-ok("a breadcrumb resolves to one section",
-  !(await call(A, "commit_edits", { message: "m", edits: [{ op: "edit_section", path: "dup.md", heading: "Guide > Appendix > Notes", mode: "replace", content: "PICKED" }] })).isError);
-const fakeErr = await call(A, "commit_edits", { message: "m", edits: [{ op: "edit_section", path: "fenced.md", heading: "Fake", mode: "replace", content: "x" }] });
-ok("a heading inside a code fence is not addressable", fakeErr.isError && fakeErr.text.includes("No heading matched"), fakeErr.text);
+{
+  gh.seed("alice/notes", { files: { "k.md": "# K\n\nbody\n" } });
+  gh.reset();
+  const refused = async (edit) => {
+    const r = await call(A, "commit_edits", { message: "m", edits: [edit] });
+    return r.isError && gh.log.length === 0 ? r.text : null;
+  };
+  ok("an edit in the old op/mode shape is refused, naming the fields",
+    /unknown field\(s\): op, mode/.test(await refused({ op: "write", path: "k.md", content: "x", mode: "create" }) ?? ""));
+  ok("an edit with fields of two kinds is refused",
+    /mixes two kinds/.test(await refused({ path: "k.md", content: "x", old_string: "body", new_string: "b" }) ?? ""));
+  ok("an edit with no kind is refused", /needs old_string and new_string/.test(await refused({ path: "k.md" }) ?? ""));
+  ok("a text edit with a sha is refused", /takes no sha/.test(await refused({ path: "k.md", old_string: "body", new_string: "b", sha: shaOf("alice/notes", "k.md") }) ?? ""));
+  ok("delete: false is refused", /delete must be true/.test(await refused({ path: "k.md", delete: false, sha: shaOf("alice/notes", "k.md") }) ?? ""));
+  ok("a malformed sha is refused", /40-character/.test(await refused({ path: "k.md", delete: true, sha: "abc" }) ?? ""));
+  ok("a text edit on a missing file says to write it whole",
+    /does not exist\. Create it by writing its whole content/.test((await call(A, "commit_edits", { message: "m", edits: [{ path: "nope.md", old_string: "a", new_string: "b" }] })).text));
+}
 
-/* ---------------- cadence telemetry ---------------- */
+/* ---------------- the changed lines a result shows ---------------- */
 
-gh.seed("alice/notes", { files: { "c1.md": "# 1\na\n", "c2.md": "# 2\nb\n", "c3.md": "# 3\nc\n" } });
-await call(A, "commit_edits", { message: "one", edits: [{ op: "str_replace", path: "c1.md", old_string: "a", new_string: "A" }] });
-await call(A, "commit_edits", { message: "two", edits: [{ op: "str_replace", path: "c2.md", old_string: "b", new_string: "B" }] });
-const third = await call(A, "commit_edits", { message: "three", edits: [{ op: "str_replace", path: "c3.md", old_string: "c", new_string: "C" }] });
-ok("three single-file commits in a row nudge toward batching", third.text.includes("edits array"), third.text.slice(-300));
+{
+  gh.seed("alice/notes", { files: { "long.md": "# L\n\nstart\n", "wide.md": "# W\n\nx\n" } });
+  const many = Array.from({ length: 3000 }, (_, i) => `row ${i} ${"z".repeat(40)}`).join("\n");
+  const big = await call(A, "commit_edits", { message: "big", edits: [{ path: "long.md", old_string: "start\n", new_string: `start\n${many}\n` }] });
+  ok("a big edit lands", !big.isError, big.text.slice(0, 200));
+  ok("its changed lines stop within the result budget", big.text.length <= 60000, `len=${big.text.length}`);
+  ok("and say how many more there are", /… [\d,]+ more changed lines; read the file to see them$/.test(big.text), big.text.slice(-200));
+  const wide = await call(A, "commit_edits", { message: "wide", edits: [{ path: "wide.md", old_string: "x\n", new_string: `${"w".repeat(2000)}\n` }] });
+  ok("a long changed line is shortened and says by how much", /^  3: w{500}… \[\+1,500 chars\]$/m.test(wide.text), wide.text.slice(0, 300));
+}
 
 /* ================= REGRESSION GUARDS =================
    One named test per bug actually shipped or caught in this project. Each fails if its fix
@@ -515,11 +520,11 @@ ok("three single-file commits in a row nudge toward batching", third.text.includ
 // sanctioned overwrite idiom silently REMOVED the file instead of replacing it.
 gh.seed("alice/notes", { files: { "reg2.md": "# Original\n\nold body\n" } });
 {
-  const sha2 = /blob sha: ([0-9a-f]{40})/.exec((await call(A, "read_md", { path: "reg2.md" })).text)[1];
+  const sha2 = shaOf("alice/notes", "reg2.md");
   gh.reset();
   const r = await call(A, "commit_edits", {
     message: "replace via delete+create",
-    edits: [{ op: "delete", path: "reg2.md", expect_sha: sha2 }, { op: "write", path: "reg2.md", content: "# Replaced\n\nnew body\n" }],
+    edits: [{ path: "reg2.md", delete: true, sha: sha2 }, { path: "reg2.md", content: "# Replaced\n\nnew body\n" }],
   });
   ok("REGRESSION delete-then-create replaces rather than deletes", !r.isError, r.text);
   const onDisk = gh.state.readFile("alice/notes", "reg2.md");
@@ -537,11 +542,11 @@ gh.seed("alice/notes", { files: { "reg2.md": "# Original\n\nold body\n" } });
 gh.seed("alice/notes", { files: { "reg3.md": "# R3\n\nbody\n" } });
 {
   gh.reset();
-  const made = await call(A, "commit_edits", { message: "create", edits: [{ op: "write", path: "reg3b.md", content: "# New\n\nz\n" }] });
+  const made = await call(A, "commit_edits", { message: "create", edits: [{ path: "reg3b.md", content: "# New\n\nz\n" }] });
   ok("REGRESSION create lands", !made.isError, made.text);
-  const sha3 = /blob sha: ([0-9a-f]{40})/.exec((await call(A, "read_md", { path: "reg3b.md" })).text)[1];
+  const sha3 = /^reg3b\.md · created · 3 lines · blob ([0-9a-f]{40})$/m.exec(made.text)?.[1];
   gh.fault("stale-ref", { times: 2 });
-  const del = await call(A, "commit_edits", { message: "delete it", edits: [{ op: "delete", path: "reg3b.md", expect_sha: sha3 }] });
+  const del = await call(A, "commit_edits", { message: "delete it", edits: [{ path: "reg3b.md", delete: true, sha: sha3 }] });
   ok("REGRESSION deleting a just-created file is not rejected as 'not present'", !del.isError, del.text);
   ok("REGRESSION the file is actually gone", !gh.state.readFile("alice/notes", "reg3b.md"));
 }
@@ -552,35 +557,35 @@ gh.seed("alice/notes", { files: { "reg3.md": "# R3\n\nbody\n" } });
 {
   gh.reset();
   const nul = await call(A, "commit_edits", {
-    message: "m", edits: [{ op: "write", path: "docs/a" + String.fromCharCode(0) + "b.md", content: "x" }],
+    message: "m", edits: [{ path: "docs/a" + String.fromCharCode(0) + "b.md", content: "x" }],
   });
   ok("REGRESSION a NUL byte in a path is rejected", nul.isError && gh.log.length === 0, nul.text);
   const del = await call(A, "commit_edits", {
-    message: "m", edits: [{ op: "write", path: "docs/a" + String.fromCharCode(127) + "b.md", content: "x" }],
+    message: "m", edits: [{ path: "docs/a" + String.fromCharCode(127) + "b.md", content: "x" }],
   });
   ok("REGRESSION a DEL byte in a path is rejected", del.isError);
   // ...and the guard must not over-match: an ordinary path has to still work.
   gh.seed("alice/notes", { files: {} });
   ok("REGRESSION the control-char guard does not reject ordinary paths",
-    !(await call(A, "commit_edits", { message: "m", edits: [{ op: "write", path: "docs/plain-name.md", content: "# ok\n" }] })).isError);
+    !(await call(A, "commit_edits", { message: "m", edits: [{ path: "docs/plain-name.md", content: "# ok\n" }] })).isError);
 }
 
 // BUG 5: GitHub's WWW-Authenticate was forwarded by the old proxy, sending claude.ai to
 // re-authenticate against GitHub in a loop while the real cause (a dead PAT) stayed invisible.
 {
   gh.fault("401");
-  const r = await call(A, "list_md", {});
+  const r = await call(A, "history", {});
   ok("REGRESSION a GitHub 401 surfaces as tool-error text", r.isError && /PAT/i.test(r.text), r.text);
   const probe = await fetch(`${B}/mcp`, {
     method: "POST", headers: { authorization: `Bearer ${A}`, "content-type": "application/json" },
-    body: JSON.stringify({ jsonrpc: "2.0", id: 9999, method: "tools/call", params: { name: "list_md", arguments: {} } }),
+    body: JSON.stringify({ jsonrpc: "2.0", id: 9999, method: "tools/call", params: { name: "history", arguments: { repo: "notes" } } }),
   });
   ok("REGRESSION a GitHub 401 never becomes an HTTP 401 from /mcp", probe.status === 200);
   ok("REGRESSION GitHub's WWW-Authenticate is never forwarded", !probe.headers.get("www-authenticate"));
 }
 
 // BUG 6 (found by the commit-safety probe): on a 422 retry nothing compared the touched files'
-// SHAs between attempts, so ops without expect_sha re-applied over the colleague's fresh content
+// SHAs between attempts, so edits without a sha re-applied over the colleague's fresh content
 // and returned a SUCCESS receipt while destroying their work.
 gh.seed("alice/notes", { files: { "reg6.md": "# Guide\n\nintro\n\n## Install\n\nstep one\n\n## Usage\n\nrun it\n" } });
 {
@@ -589,7 +594,7 @@ gh.seed("alice/notes", { files: { "reg6.md": "# Guide\n\nintro\n\n## Install\n\n
     thenAdvanceHeadWith: { repo: "alice/notes", path: "reg6.md", content: "# Guide\n\nintro\n\n## Install\n\nDO NOT DELETE - colleague hotfix\n\n## Usage\n\nrun it\n" },
   });
   const r = await call(A, "commit_edits", {
-    message: "delete install", edits: [{ op: "edit_section", path: "reg6.md", heading: "Install", mode: "delete" }],
+    message: "delete install", edits: [{ path: "reg6.md", old_string: "## Install\n\nstep one\n\n", new_string: "" }],
   });
   ok("REGRESSION a retry that would clobber a colleague FAILS instead of succeeding", r.isError, r.text.slice(0, 200));
   ok("REGRESSION the colleague's hotfix survives",
@@ -604,7 +609,7 @@ gh.seed("alice/notes", { files: { "reg6.md": "# Guide\n\nintro\n\n## Install\n\n
   gh.seed("alice/notes", { files: { "reg6b.md": "# A\n\nx\n", "other.md": "# O\n\no\n" } });
   gh.reset();
   gh.fault("422-once", { thenAdvanceHeadWith: { repo: "alice/notes", path: "other.md", content: "# O\n\ncolleague\n" } });
-  const r = await call(A, "commit_edits", { message: "edit a", edits: [{ op: "str_replace", path: "reg6b.md", old_string: "x", new_string: "y" }] });
+  const r = await call(A, "commit_edits", { message: "edit a", edits: [{ path: "reg6b.md", old_string: "x", new_string: "y" }] });
   ok("REGRESSION a retry that touches nothing shared still succeeds", !r.isError, r.text.slice(0, 200));
   ok("REGRESSION the colleague's unrelated file survives the retry",
     String(gh.state.readFile("alice/notes", "other.md")).includes("colleague"));
@@ -618,8 +623,8 @@ gh.seed("alice/notes", { files: { "reg7.md": "# G\n\nrun it\n" } });
   const r = await call(A, "commit_edits", {
     message: "mixed",
     edits: [
-      { op: "write", path: "reg7new.md", content: "# A\n\ud800 lone\n" },
-      { op: "str_replace", path: "reg7.md", old_string: "run it", new_string: "```js\nrun it" },
+      { path: "reg7new.md", content: "# A\n\ud800 lone\n" },
+      { path: "reg7.md", old_string: "run it", new_string: "```js\nrun it" },
     ],
   });
   ok("REGRESSION a batch with a bad file fails", r.isError, r.text.slice(0, 160));
@@ -631,7 +636,7 @@ gh.seed("alice/notes", { files: { "reg7.md": "# G\n\nrun it\n" } });
   // A lone surrogate cannot be encoded as UTF-8, so it must be refused, not silently committed
   // as U+FFFD.
   gh.reset();
-  const r = await call(A, "commit_edits", { message: "surrogate", edits: [{ op: "write", path: "sur.md", content: "# S\n\nlone \ud800 end\n" }] });
+  const r = await call(A, "commit_edits", { message: "surrogate", edits: [{ path: "sur.md", content: "# S\n\nlone \ud800 end\n" }] });
   ok("REGRESSION an unpaired surrogate is refused, not committed as U+FFFD", r.isError && /surrogate/i.test(r.text), r.text.slice(0, 200));
   ok("REGRESSION refusing it issues zero mutative requests", gh.log.every((x) => x.method === "GET"));
 }
@@ -642,7 +647,7 @@ gh.seed("alice/notes", { files: { "reg8.md": "start\n" } });
   gh.reset();
   const send = () => fetch(`${B}/mcp`, {
     method: "POST", headers: { authorization: `Bearer ${A}`, "content-type": "application/json" },
-    body: JSON.stringify({ jsonrpc: "2.0", method: "tools/call", params: { name: "commit_edits", arguments: { message: "notif", edits: [{ op: "write", path: "reg8.md", mode: "append", content: "line\n" }] } } }),
+    body: JSON.stringify({ jsonrpc: "2.0", method: "tools/call", params: { name: "commit_edits", arguments: { message: "notif", edits: [{ path: "reg8.md", old_string: "start\n", new_string: "start\nline\n" }] } } }),
   });
   const r1 = await send();
   ok("REGRESSION an id-less tools/call returns 202 with no body", r1.status === 202 && (await r1.text()) === "");
@@ -658,19 +663,16 @@ gh.seed("alice/notes", { files: { "reg8.md": "start\n" } });
 // BUG 9: advertised schema bounds were never enforced (claude.ai does not validate them for us).
 {
   ok("REGRESSION an empty commit message is rejected",
-    (await call(A, "commit_edits", { message: "", edits: [{ op: "write", path: "x9.md", content: "y" }] })).isError);
+    (await call(A, "commit_edits", { message: "", edits: [{ path: "x9.md", content: "y" }] })).isError);
   ok("REGRESSION an over-long commit message is rejected",
-    (await call(A, "commit_edits", { message: "z".repeat(2500), edits: [{ op: "write", path: "x9.md", content: "y" }] })).isError);
+    (await call(A, "commit_edits", { message: "z".repeat(2500), edits: [{ path: "x9.md", content: "y" }] })).isError);
   ok("REGRESSION more than 100 edits is rejected",
-    (await call(A, "commit_edits", { message: "m", edits: Array.from({ length: 101 }, (_, i) => ({ op: "write", path: `b${i}.md`, content: "y" })) })).isError);
+    (await call(A, "commit_edits", { message: "m", edits: Array.from({ length: 101 }, (_, i) => ({ path: `b${i}.md`, content: "y" })) })).isError);
   ok("REGRESSION an unknown field on an edit is rejected",
-    (await call(A, "commit_edits", { message: "m", edits: [{ op: "write", path: "x9.md", content: "y", bogus: 1 }] })).isError);
-  ok("REGRESSION mode:null is not silently treated as create",
-    (await call(A, "commit_edits", { message: "m", edits: [{ op: "write", path: "x9.md", content: "y", mode: null }] })).isError);
-  ok("REGRESSION write mode=overwrite without expect_sha is rejected before any network call", (() => true)());
+    (await call(A, "commit_edits", { message: "m", edits: [{ path: "x9.md", content: "y", bogus: 1 }] })).isError);
   gh.reset();
-  const ow = await call(A, "commit_edits", { message: "m", edits: [{ op: "write", path: "reg8.md", mode: "overwrite", content: "y" }] });
-  ok("REGRESSION overwrite without expect_sha is caught at the argument layer", ow.isError && gh.log.length === 0, `log=${gh.log.length}`);
+  const nosha = await call(A, "commit_edits", { message: "m", edits: [{ path: "reg8.md", delete: true }] });
+  ok("REGRESSION delete without sha is caught at the argument layer", nosha.isError && gh.log.length === 0, `log=${gh.log.length}`);
 }
 
 // BUG 10: JWT audience was minted but never verified.
@@ -714,8 +716,8 @@ gh.seed("alice/notes", { files: { "reg8.md": "start\n" } });
 
 gh.seed("alice/notes", { files: { "h1.md": "# One\n\nalpha\n", "h2.md": "# Two\n\nbeta\n" } });
 {
-  await call(A, "commit_edits", { message: "edit one", edits: [{ op: "str_replace", path: "h1.md", old_string: "alpha", new_string: "ALPHA" }] });
-  await call(A, "commit_edits", { message: "edit two", edits: [{ op: "str_replace", path: "h2.md", old_string: "beta", new_string: "BETA" }] });
+  await call(A, "commit_edits", { message: "edit one", edits: [{ path: "h1.md", old_string: "alpha", new_string: "ALPHA" }] });
+  await call(A, "commit_edits", { message: "edit two", edits: [{ path: "h2.md", old_string: "beta", new_string: "BETA" }] });
 
   const h = await call(A, "history", {});
   ok("history lists commits newest first", !h.isError && h.text.includes("edit two") && h.text.includes("edit one"), h.text.slice(0, 200));
@@ -734,8 +736,7 @@ gh.seed("alice/notes", { files: { "h1.md": "# One\n\nalpha\n", "h2.md": "# Two\n
   ok("show_commit rejects an unknown sha", (await call(A, "show_commit", { sha: "0".repeat(40) })).isError);
   // history is read-only, so a non-.md path is legitimate — only commit_edits is markdown-only.
   ok("history accepts a non-.md path", !(await call(A, "history", { path: "notes.txt" })).isError);
-  ok("history and show_commit are read-only",
-    (await call(A, "history", {})).text.includes("PENDING") && !gh.log.some((r) => r.method === "PUT"));
+  ok("history and show_commit are read-only", !(await call(A, "history", {})).isError && !gh.log.some((r) => r.method === "PUT"));
 
   const bobHist = await call(BK, "history", {});
   ok("history is scoped to the caller's own repo",
@@ -745,13 +746,13 @@ gh.seed("alice/notes", { files: { "h1.md": "# One\n\nalpha\n", "h2.md": "# Two\n
 
 /* ---------- REGRESSION: the new tools, per the two verifier reports ---------- */
 
-// A read-only tool must not claim "Nothing was committed", and real GitHub answers 422 (not
+// A read-only tool must not claim "Nothing was saved", and real GitHub answers 422 (not
 // 404) for an unknown or ambiguous sha — 404 there means the repo is invisible to the token.
 {
   const bad = await call(A, "show_commit", { sha: "deadbeef" });
   ok("REGRESSION an unknown sha is a plain not-found, not a permissions error",
     bad.isError && /No commit/i.test(bad.text) && !/Contents: Read and write/i.test(bad.text), bad.text.slice(0, 200));
-  ok("REGRESSION a read-only failure never says 'Nothing was committed'", !/Nothing was committed/i.test(bad.text), bad.text.slice(0, 200));
+  ok("REGRESSION a read-only failure never says 'Nothing was saved'", !/Nothing was saved/i.test(bad.text), bad.text.slice(0, 200));
   ok("REGRESSION an unknown sha mentions ambiguity as a cause", /ambiguous/i.test(bad.text), bad.text.slice(0, 200));
 }
 
@@ -766,7 +767,7 @@ gh.seed("alice/notes", { files: { "h1.md": "# One\n\nalpha\n", "h2.md": "# Two\n
   ok("REGRESSION history accepts a non-.md path", !rs.isError, rs.text.slice(0, 200));
   ok("REGRESSION history still rejects a traversal path", (await call(A, "history", { path: "../../etc/passwd" })).isError);
   ok("REGRESSION history still rejects a leading slash", (await call(A, "history", { path: "/docs" })).isError);
-  ok("commit_edits still requires .md", (await call(A, "commit_edits", { message: "m", edits: [{ op: "write", path: "src/x.rs", content: "y" }] })).isError);
+  ok("commit_edits still requires .md", (await call(A, "commit_edits", { message: "m", edits: [{ path: "src/x.rs", content: "y" }] })).isError);
 }
 
 // An unknown branch used to be reported as a PAT-scope failure, sending the operator to audit
@@ -781,7 +782,7 @@ gh.seed("alice/notes", { files: { "h1.md": "# One\n\nalpha\n", "h2.md": "# Two\n
 {
   gh.seed("alice/notes", { files: { "big.md": "# Big\n\nseed\n" } });
   const huge = "x".repeat(200000);
-  await call(A, "commit_edits", { message: "m", edits: [{ op: "str_replace", path: "big.md", old_string: "seed", new_string: "seed2" }] });
+  await call(A, "commit_edits", { message: "m", edits: [{ path: "big.md", old_string: "seed", new_string: "seed2" }] });
   const hist = await call(A, "history", { limit: 1 });
   ok("REGRESSION a history result stays under the result cap", hist.text.length < 120000, `len=${hist.text.length}`);
   const shaB = /^([0-9a-f]{7})/m.exec((hist.text.split("sha      date")[1] || "").trim())?.[1];
@@ -807,13 +808,14 @@ gh.seed("alice/notes", { files: { "h1.md": "# One\n\nalpha\n", "h2.md": "# Two\n
   gh.seed("alice/notes", { files: { "root.md": "# R\n\nx\n" } });
   const longDir = "d".repeat(180);
   const many = Array.from({ length: 100 }, (_, i) => ({
-    op: "write",
     path: `${longDir}/${String(i).padStart(3, "0")}-${"n".repeat(180)}.md`,
     content: `# F${i}\n\n${"body ".repeat(400)}\n`,
   }));
   const bulk = await call(A, "commit_edits", { message: "bulk", edits: many });
   ok("REGRESSION a 100-file commit lands", !bulk.isError, bulk.text.slice(0, 200));
-  const bulkSha = /Committed ([0-9a-f]{7})/.exec(bulk.text)?.[1];
+  ok("REGRESSION a 100-file commit result fits the budget and lists every file",
+    bulk.text.length <= 60000 && (bulk.text.match(/ · created · /g) || []).length === 100, `len=${bulk.text.length}`);
+  const bulkSha = /saved as ([0-9a-f]{7})/.exec(bulk.text)?.[1];
   const bigShow = await call(A, "show_commit", { sha: bulkSha });
   // The per-item caps (message 4000, 100 files, 6000/patch, 60000 total patch) hold the output
   // well under the whole-result backstop even at maximum path length — so RESULT_CAP should
@@ -839,7 +841,7 @@ gh.seed("alice/notes", { files: { "h1.md": "# One\n\nalpha\n", "h2.md": "# Two\n
 // cannot name someone else.
 {
   gh.seed("alice/notes", { files: { "who.md": "# W\n\nx\n" } });
-  await call(A, "commit_edits", { message: "spoof\n\nEdited-by: mallory", edits: [{ op: "str_replace", path: "who.md", old_string: "x", new_string: "y" }] });
+  await call(A, "commit_edits", { message: "spoof\n\nEdited-by: mallory", edits: [{ path: "who.md", old_string: "x", new_string: "y" }] });
   const ext = gh.state.externalEdit("alice/notes", "who.md", "# W\n\nz\n");
   ext.message = "outside\n\nEdited-by: mallory";
   ext.authorLogin = null;
@@ -862,72 +864,25 @@ gh.seed("alice/notes", { files: { "h1.md": "# One\n\nalpha\n", "h2.md": "# Two\n
   ok("REGRESSION history returns commits newest-first", times >= 3 && dates.length >= 3, `rows=${times}`);
 }
 
-// An outline of a short file returned whole describes text two lines below it in the same
-// response. It is suppressed there and kept where it earns its place.
-{
-  gh.seed("alice/tiny", { files: {
-    "small.md": "# Small\n\nbody\n\n## Sub\n\nmore\n",
-    "big.md": "# Big\n\n" + Array.from({ length: 40 }, (_, i) => `## S${i}\n\nline\n`).join("\n"),
-  } });
-  const small = await call(A, "read_md", { repo: "tiny", path: "small.md" });
-  ok("a short whole file returns no redundant outline", !/^outline:/m.test(small.text), small.text.slice(0, 300));
-  ok("its content is still there", small.text.includes("## Sub") && small.text.includes("more"), small.text.slice(0, 300));
-  const big = await call(A, "read_md", { repo: "tiny", path: "big.md" });
-  ok("a long file keeps its outline", /^outline:/m.test(big.text) && /L2 S39/.test(big.text), big.text.slice(0, 300));
-  const paged = await call(A, "read_md", { repo: "tiny", path: "small.md", offset_lines: 3 });
-  ok("a windowed read keeps its outline even when short", /^outline:/m.test(paged.text), paged.text.slice(0, 300));
-}
-
-/* ---------------- overview: one call to orient ---------------- */
-
-{
-  // A repo this suite has not touched yet: repoIndex caches per repo+branch, so reusing one
-  // whose index was already read as absent would test the cache, not the tool.
-  gh.seed("alice/overview-demo", { files: {
-    "INDEX.md": "# notes\n\nRouter. Go to a folder index.\n",
-    "docs/index.md": "# docs\n\nfolder router\n",
-    "docs/guide.md": "# Guide\n\nbody\n",
-    "img/logo.png": "notreallyapng",
-  } });
-  gh.reset();
-  const o = await call(A, "overview", { repo: "overview-demo" });
-  ok("overview returns the root index verbatim", o.text.includes("Router. Go to a folder index."), o.text.slice(0, 400));
-  ok("overview lists every path, not only markdown", /docs\/guide\.md/.test(o.text) && /img\/logo\.png/.test(o.text), o.text);
-  ok("overview marks the non-markdown ones", /img\/logo\.png\s+\d+\s+\(not markdown\)/.test(o.text), o.text);
-  ok("overview carries sizes so the next call can skip a big file", /docs\/guide\.md\s+\d+/.test(o.text), o.text);
-  ok("overview counts files and markdown separately", /4 file\(s\), 3 markdown/.test(o.text), o.text.slice(0, 200));
-  ok("overview does NOT inline folder indexes", !o.text.includes("folder router"), o.text.slice(0, 600));
-  ok("overview is read-only", gh.log.filter((r) => r.method !== "GET").length === 0);
-
-  const capped = await call(A, "overview", { repo: "overview-demo", max_files: 2 });
-  ok("overview discloses its own cap", /showing 2 of 4 paths/.test(capped.text), capped.text.slice(0, 260));
-
-  gh.seed("alice/no-router", { files: { "notes.md": "# n\n" } });
-  const noIdx = await call(A, "overview", { repo: "no-router" });
-  ok("a repo with no root index says so rather than pretending",
-    /no INDEX\.md, index\.md or README\.md at the repository root/.test(noIdx.text), noIdx.text.slice(0, 400));
-}
-
 /* ---------------- repo is required, on every tool ---------------- */
 
 {
   // A silent default is how an edit lands in the wrong project while every message reads like
   // success, so every tool refuses rather than guessing.
   for (const [tool, args] of [
-    ["overview", {}],
-    ["list_md", {}],
-    ["read_md", { path: "guide.md" }],
+    ["glob", { pattern: "**" }],
+    ["grep", { pattern: "x" }],
+    ["read", { paths: ["guide.md"] }],
     ["history", {}],
     ["show_commit", { sha: "abcdef1" }],
-    ["agent_instructions", {}],
-    ["commit_edits", { message: "m", edits: [{ op: "write", path: "x.md", content: "# x\n" }] }],
+    ["commit_edits", { message: "m", edits: [{ path: "x.md", content: "# x\n" }] }],
   ]) {
     const r = await rawCall(A, tool, args);
     const t = r.body?.result?.content?.[0]?.text ?? "";
     ok(`${tool} refuses a call with no repo`, r.body?.result?.isError && /repo is required/.test(t), t.slice(0, 200));
     ok(`${tool}'s refusal says there is no default`, /no default repository|can address one repository/.test(t), t.slice(0, 200));
   }
-  const empty = await rawCall(A, "list_md", { repo: "" });
+  const empty = await rawCall(A, "history", { repo: "" });
   ok("an empty repo string is refused, not treated as unset-and-defaulted",
     empty.body?.result?.isError && /repo is required/.test(empty.body.result.content[0].text));
   ok("the schema marks repo required on every tool but create_repo",
@@ -942,35 +897,35 @@ gh.seed("alice/second", { files: { "INDEX.md": "# second\n\nthe second project's
 for (const r of ["alice/notes", "alice/second"]) gh.state.collaborators.set(r, new Set(["frank"]));
 
 {
-  const here = await call(A, "list_md", {});
+  const here = await call(A, "history", {});
   ok("omitting repo uses the default repo", here.text.includes("alice/notes on main"), here.text.slice(0, 120));
 
   gh.log.length = 0;
-  const other = await call(A, "list_md", { repo: "second" });
+  const other = await call(A, "history", { repo: "second" });
   ok("a bare name resolves against the configured owner", other.text.includes("alice/second on main"), other.text.slice(0, 120));
   ok("only the named repo is touched",
     gh.log.filter((r) => r.path.startsWith("/repos/")).every((r) => r.path.startsWith("/repos/alice/second")),
     JSON.stringify(gh.log.filter((r) => r.path.startsWith("/repos/") && !r.path.startsWith("/repos/alice/second")).map((r) => r.path)));
 
-  const full = await call(A, "list_md", { repo: "alice/second" });
+  const full = await call(A, "history", { repo: "alice/second" });
   ok("owner/name form resolves too", full.text.includes("alice/second on main"));
 
   gh.log.length = 0;
-  const foreign = await call(A, "list_md", { repo: "wiki" });
+  const foreign = await call(A, "history", { repo: "wiki" });
   ok("a name the PAT cannot see is refused", foreign.isError && /No repository named "wiki" is visible/.test(foreign.text), foreign.text.slice(0, 220));
   ok("and the refusal names the way to address it directly", /"owner\/wiki"/.test(foreign.text), foreign.text.slice(0, 220));
 
-  const nonsense = await call(A, "list_md", { repo: "a/b/c" });
+  const nonsense = await call(A, "history", { repo: "a/b/c" });
   ok("a three-segment repo is refused", nonsense.isError && /not a repository/.test(nonsense.text));
-  const traversal = await call(A, "list_md", { repo: "../etc" });
+  const traversal = await call(A, "history", { repo: "../etc" });
   ok("a traversal repo name is refused", traversal.isError, traversal.text.slice(0, 160));
 
   // Editing across repos in the same session must not leak content between them.
   const w = await call(A, "commit_edits", {
     repo: "second",
-    message: "add", edits: [{ op: "write", path: "fresh.md", content: "# Fresh\n\nnew\n" }],
+    message: "add", edits: [{ path: "fresh.md", content: "# Fresh\n\nnew\n" }],
   });
-  ok("commit_edits honours repo", !w.isError && w.text.includes("alice/second@main"), w.text.slice(0, 200));
+  ok("commit_edits honours repo", !w.isError && /^second: saved as [0-9a-f]{7}/.test(w.text), w.text.slice(0, 200));
   ok("the file landed in the named repo", !!gh.state.readFile("alice/second", "fresh.md"));
   ok("and nowhere else", !gh.state.readFile("alice/notes", "fresh.md"));
 }
@@ -998,7 +953,7 @@ for (const r of ["alice/notes", "alice/second"]) gh.state.collaborators.set(r, n
 
 
   // It is reachable with no reconfiguration — the whole point of owner-wide reach.
-  const l = await call(A, "list_md", { repo: "brand-new" });
+  const l = await call(A, "history", { repo: "brand-new" });
   ok("the new repo is reachable with no redeploy", !l.isError && l.text.includes("alice/brand-new on main"), l.text.slice(0, 160));
 
   gh.log.length = 0;
@@ -1017,7 +972,7 @@ for (const r of ["alice/notes", "alice/second"]) gh.state.collaborators.set(r, n
   {
     const F = (await tokenFor("secret-frank")).tok.access_token;
     repoOf.set(F, "notes");
-    const reach = await call(F, "list_md", { repo: "notes" });
+    const reach = await call(F, "history", { repo: "notes" });
     ok("a PAT that owns nothing still reaches what it collaborates on", !reach.isError && reach.text.includes("alice/notes on main"), reach.text.slice(0, 160));
     const mine = await call(F, "create_repo", { name: "franks-thing", overview: "his" });
     ok("create_repo names the account GitHub actually created under",
@@ -1033,146 +988,8 @@ for (const r of ["alice/notes", "alice/second"]) gh.state.collaborators.set(r, n
   ok("a denied creation leaves no repo", !gh.state.repos.has("alice/denied"));
 }
 
-/* ---------------- agent_instructions ---------------- */
+/* ---------------- what no result carries ---------------- */
 
-const BEGIN = "--- BEGIN AGENT INSTRUCTIONS ---";
-const END = "--- END AGENT INSTRUCTIONS ---";
-
-{
-  const r = await call(A, "agent_instructions", { repo: "notes" });
-  ok("agent_instructions returns the block", !r.isError && /Project context lives in the GitHub repository/.test(r.text), r.text.slice(0, 200));
-  ok("it names the canonical owner/name, not the bare name it was asked with",
-    /repository `alice\/notes`/.test(r.text) && !/repository `notes`/.test(r.text), r.text.slice(0, 200));
-  ok("no {{REPO}} survives substitution", !r.text.includes("{{REPO}}"), r.text.slice(0, 400));
-  // The ledger quotes a held batch's commit message verbatim, so a rule would not be a delimiter
-  // the block owns. These markers are.
-  ok("the block is fenced by markers nothing else in a result can emit",
-    r.text.split(END).length === 2 && r.text.indexOf("PENDING:") > r.text.indexOf(END), r.text.slice(-400));
-
-  // The whole point of one source of truth: the tool and the script must emit the same bytes.
-  const script = fileURLToPath(new URL("../connector-prompt.sh", import.meta.url));
-  const viaScript = execFileSync(script, ["alice/notes", "--print"], { encoding: "utf8" });
-  ok("the script and the tool hand out identical text",
-    r.text.split(`${BEGIN}\n`)[1].split(END)[0] === viaScript, JSON.stringify(viaScript.slice(0, 80)));
-
-  const missing = await call(A, "agent_instructions", { repo: "no-such-repo" });
-  ok("instructions for a repository this connection cannot reach are refused",
-    missing.isError && !/Project context lives/.test(missing.text), missing.text.slice(0, 200));
-
-  // "owner/name" skips name resolution, so this is the path on which the tool would otherwise
-  // issue no request at all and hand out a block for a repository that does not exist.
-  const ghost = await call(A, "agent_instructions", { repo: "alice/not-a-repo" });
-  ok("a fully-qualified name is proved too, not taken on trust",
-    ghost.isError && !/Project context lives/.test(ghost.text), ghost.text.slice(0, 200));
-
-  const created = await call(A, "create_repo", { name: "handoff", overview: "what it holds" });
-  ok("create_repo points at agent_instructions for the handoff",
-    /agent_instructions\(\{repo:"handoff"\}\)/.test(created.text), created.text.slice(-300));
-
-  // Deliberately after create_repo: it clears the cached roster, so resolving "handoff" really
-  // goes to GitHub and the log below is not empty for the wrong reason.
-  gh.log.length = 0;
-  const viaNew = await call(A, "agent_instructions", { repo: "handoff" });
-  ok("it reaches GitHub and mutates nothing",
-    !viaNew.isError && gh.log.length > 0 && gh.log.every((e) => e.method === "GET"),
-    JSON.stringify(gh.log.map((e) => `${e.method} ${e.path}`)));
-}
-
-/* ---------------- batch read and outlines ---------------- */
-
-{
-  gh.seed("alice/notes", { files: {
-    "b1.md": "# One\n\nalpha\n",
-    "b2.md": "# Two\n\n## Sub\n\nbeta\n",
-    "b3.md": "# Three\n\ngamma\n",
-  } });
-
-  gh.log.length = 0;
-  const many = await call(A, "read_md", { paths: ["b1.md", "b2.md", "missing.md"] });
-  ok("a batch read returns every readable file", many.text.includes("alpha") && many.text.includes("beta"), many.text.slice(0, 400));
-  ok("a missing path in a batch reports itself without failing the call",
-    !many.isError && /=== missing\.md ===/.test(many.text) && /does not exist/.test(many.text), many.text.slice(0, 600));
-  ok("a batch says how many of how many came back", /2 of 3 file\(s\) returned/.test(many.text), many.text.slice(0, 160));
-  ok("each batch entry carries its own blob sha", (many.text.match(/blob [0-9a-f]{40}/g) || []).length === 2, many.text.slice(0, 400));
-
-  const both = await call(A, "read_md", { path: "b1.md", paths: ["b2.md"] });
-  ok("path and paths together are refused", both.isError && /either path or paths/.test(both.text));
-  const offset = await call(A, "read_md", { paths: ["b1.md"], offset_lines: 2 });
-  ok("offset_lines is refused with paths", offset.isError && /single path/.test(offset.text));
-  const dupe = await call(A, "read_md", { paths: ["b1.md", "b1.md"] });
-  ok("a duplicated path in a batch is refused", dupe.isError && /more than once/.test(dupe.text));
-  const notMd = await call(A, "read_md", { paths: ["README.txt"] });
-  ok("a batch still enforces .md", notMd.isError && /not a \.md file/.test(notMd.text));
-
-  // The shared budget is spent in order, and what got cut says so rather than vanishing.
-  const tight = await call(A, "read_md", { paths: ["b1.md", "b2.md", "b3.md"], max_bytes: 1000 });
-  ok("a shared byte budget is spent in the caller's order", tight.text.indexOf("alpha") < tight.text.indexOf("beta"), "order");
-
-  const out = await call(A, "list_md", { path_prefix: "b", outline: true });
-  ok("outline mode lists headings", /L1 One/.test(out.text) && /L2 Sub/.test(out.text), out.text.slice(0, 500));
-  ok("outline mode keeps the sha/size row", /^[0-9a-f]{40}\s+\d+\s+b1\.md$/m.test(out.text), out.text.slice(0, 500));
-
-  const files = Object.fromEntries(Array.from({ length: 45 }, (_, i) => [`wide/f${i}.md`, `# F${i}\n\nx\n`]));
-  gh.seed("alice/notes", { files });
-  const tooMany = await call(A, "list_md", { outline: true });
-  ok("outline mode refuses an unbounded listing", tooMany.isError && /the limit is 40/.test(tooMany.text), tooMany.text.slice(0, 250));
-  ok("and names the way to narrow it", /path_prefix or max_results/.test(tooMany.text));
-  const narrowed = await call(A, "list_md", { outline: true, max_results: 5 });
-  ok("outline mode works once narrowed", !narrowed.isError && /L1 F/.test(narrowed.text), narrowed.text.slice(0, 300));
-}
-
-/* ---------------- a held batch belongs to its repo ---------------- */
-
-{
-  gh.seed("alice/notes", { files: { "held.md": "# Held\n\nbody\n" } });
-  const failed = await call(A, "commit_edits", {
-    message: "will fail",
-    edits: [{ op: "str_replace", path: "held.md", old_string: "nowhere in this file", new_string: "x" }],
-  });
-  const ref = /retry_ref (r_[0-9a-f]{6})/.exec(failed.text)?.[1];
-  ok("a failed batch is still retained", !!ref, failed.text.slice(0, 300));
-  ok("the held note names the repo it was built against", /operations against alice\/notes/.test(failed.text), failed.text.slice(0, 400));
-
-  const wrongRepo = await call(A, "commit_edits", { repo: "second", message: "retry", retry_ref: ref });
-  ok("a held batch cannot be replayed into another repo",
-    wrongRepo.isError && /built against alice\/notes, not alice\/second/.test(wrongRepo.text), wrongRepo.text.slice(0, 300));
-  ok("the wrong-repo refusal names the right call", /repo:"notes"/.test(wrongRepo.text), wrongRepo.text.slice(0, 300));
-  ok("and it wrote nothing", !gh.state.readFile("alice/second", "held.md"));
-}
-
-/* ---------------- no result carries an unasked-for index ---------------- */
-
-{
-  // The index is delivered by overview(), which is asked for. Attaching it to every result
-  // instead meant paying ~3.5k tokens per call for one piece of information.
-  gh.seed("alice/quiet", { files: { "INDEX.md": "# quiet\n\nROUTER TEXT\n", "a.md": "# A\n\nx\n" } });
-  for (const [tool, args] of [
-    ["list_md", { repo: "quiet" }],
-    ["read_md", { repo: "quiet", path: "a.md" }],
-    ["history", { repo: "quiet" }],
-    ["commit_edits", { repo: "quiet", message: "m", edits: [{ op: "write", path: "b.md", content: "# B\n" }] }],
-  ]) {
-    const r = await call(A, tool, args);
-    ok(`${tool} does not append the repository's index`, !r.text.includes("ROUTER TEXT"), r.text.slice(-200));
-  }
-  const o = await call(A, "overview", { repo: "quiet" });
-  ok("overview does deliver it, because it was asked for", o.text.includes("ROUTER TEXT"), o.text.slice(0, 300));
-
-  // overview reads it live, so a commit through this server is visible on the next call.
-  const before = await call(A, "read_md", { repo: "quiet", path: "INDEX.md" });
-  const sha = /blob sha: ([0-9a-f]{40})/.exec(before.text)[1];
-  await call(A, "commit_edits", {
-    repo: "quiet", message: "rewrite index",
-    edits: [{ op: "write", path: "INDEX.md", mode: "overwrite", expect_sha: sha, content: "# quiet\n\nROUTER REWRITTEN\n" }],
-  });
-  const after = await call(A, "overview", { repo: "quiet" });
-  ok("a commit invalidates the cached index rather than serving the old router",
-    after.text.includes("ROUTER REWRITTEN") && !after.text.includes("ROUTER TEXT"), after.text.slice(0, 400));
-}
-
-/* ---------------- the ledger ---------------- */
-
-ok("EVERY tool result carried the standing PENDING line", ledgerMisses === 0, `${ledgerMisses} result(s) missing it`);
 // A roster on every result would be a screenful of irrelevant names for any broadly-scoped PAT,
 // and nothing needs it: every tool names its repository explicitly.
 ok("NO tool result lists the repositories this connection can reach", rosterMisses === 0, `${rosterMisses} result(s) printed one`);

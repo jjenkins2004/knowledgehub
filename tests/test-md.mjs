@@ -1,5 +1,5 @@
 // Unit tests for the pure markdown layer. Run: npm run build && node test-md.mjs
-import { deltaInvariants, editSection, parseDoc, render, scanHeadings, sectionSpan, strReplace } from "../dist/md.js";
+import { deltaInvariants, lineDelta, parseDoc, render, resolveHeading, scanHeadings, sectionSpan, strReplace } from "../dist/md.js";
 
 let pass = 0;
 let fail = 0;
@@ -11,8 +11,14 @@ const ok = (name, cond, extra = "") => {
 const L = (s) => s.split("\n");
 const texts = (src) => scanHeadings(L(src)).headings.map((h) => h.text).join(",");
 const threw = (fn) => { try { fn(); return null; } catch (e) { return e.message; } };
-const sr = (raw, ...a) => { const d = parseDoc(raw); const r = strReplace(d, "a.md", ...a); return { out: render(r.doc), lf: r.doc.text, note: r.note }; };
-const es = (raw, ...a) => { const d = parseDoc(raw); const r = editSection(d, "a.md", ...a); return { out: render(r.doc), lf: r.doc.text, note: r.note }; };
+const sr = (raw, ...a) => { const r = strReplace(parseDoc(raw), "a.md", ...a); return { out: render(r), lf: r.text }; };
+/** The text of the section a heading spec resolves to, the way read's section does. */
+const sec = (raw, spec) => {
+  const lines = parseDoc(raw).lines;
+  const scan = scanHeadings(lines);
+  const span = sectionSpan(scan.headings, resolveHeading(scan, spec, "a.md"), lines.length);
+  return lines.slice(span.start, span.end).join("\n");
+};
 
 /* ---------- scanner: the 22 prototype cases ---------- */
 
@@ -70,12 +76,9 @@ ok("setext span starts at the paragraph line", (() => {
 ok("REGRESSION one-line HTML comment does not swallow the file",
   texts("# Project\n\n<!-- markdownlint-disable MD013 -->\n\n## Install\n\nx\n\n## Usage\n\ny\n") === "Project,Install,Usage");
 // Sections after a one-line comment must be addressable at all — previously the scanner could
-// not see them, so they could neither be edited nor protected from an edit above them.
-// (Replacing the H1 body legitimately takes its nested H2s; that is documented behavior.)
-ok("REGRESSION a section after a one-line comment is addressable", (() => {
-  const r = es("# Project\n\n<!-- toc -->\n\n## Install\n\nx\n\n## Usage\n\ny\n", "Install", "replace", "npm i");
-  return r.out.includes("npm i") && r.out.includes("## Usage") && r.out.includes("<!-- toc -->");
-})());
+// not see them, so read could not find them by heading.
+ok("REGRESSION a section after a one-line comment is addressable",
+  sec("# Project\n\n<!-- toc -->\n\n## Install\n\nx\n\n## Usage\n\ny\n", "Install") === "## Install\n\nx\n");
 ok("REGRESSION one-line <pre> closes on itself", texts("# A\n\n<pre>x</pre>\n\n## B\n") === "A,B");
 ok("REGRESSION one-line <script> closes on itself", texts("# A\n\n<script>var x=1</script>\n\n## B\n") === "A,B");
 ok("REGRESSION one-line CDATA closes on itself", texts("# A\n\n<![CDATA[x]]>\n\n## B\n") === "A,B");
@@ -112,11 +115,6 @@ ok("REGRESSION deleting through end of file keeps the surviving last line's own 
   sr("x\na\r\nb", "b", "", false).out === "x\na\r\n" && sr("a\r\nb\n", "b\n", "", false).out === "a\r\n");
 ok("a file without a final newline does not match one",
   threw(() => strReplace(parseDoc("a\nb"), "a.md", "b\n", "c\n", false)) !== null);
-{
-  const appended = editSection(parseDoc("# T\n\n## Notes\n- one\n"), "a.md", "Notes", "append", "- two\n").doc;
-  ok("REGRESSION str_replace can anchor on a line edit_section just appended at end of file",
-    render(strReplace(appended, "a.md", "- two\n", "- two\n- three\n", false).doc) === "# T\n\n## Notes\n- one\n- two\n- three\n");
-}
 
 // REGRESSION: a mixed-EOL file used to be rewritten wholesale to the majority ending.
 ok("REGRESSION mixed EOL: untouched CRLF line keeps its CRLF",
@@ -135,14 +133,12 @@ ok("REGRESSION mixed EOL: untouched LF line keeps its LF",
   ok("2 matches names both remedies", msg.includes("more surrounding context") && msg.includes("replace_all=true"), msg);
   const r = sr("a\nfoo\nb\nfoo\n", "foo", "bar", true);
   ok("replace_all replaces every occurrence", r.out === "a\nbar\nb\nbar\n", JSON.stringify(r.out));
-  ok("replace_all reports the count", r.note.includes("2 occurrence"));
 }
 
 // REGRESSION: overlapping matches were counted and spliced as separate replacements.
 ok("REGRESSION replace_all does not count overlapping matches",
   sr("a -- b\nsep: -----\n", "--", "X", true).out === "a X b\nsep: XX-\n",
   JSON.stringify(sr("a -- b\nsep: -----\n", "--", "X", true).out));
-ok("REGRESSION overlapping count is reported honestly", sr("a -- b\nsep: -----\n", "--", "X", true).note.includes("3 occurrence"));
 ok("REGRESSION aaaa/aa yields two replacements", sr("aaaa\n", "aa", "b", true).out === "bb\n");
 ok("REGRESSION xaaay/aa yields one replacement", sr("xaaay\n", "aa", "b", true).out === "xbay\n");
 
@@ -168,77 +164,59 @@ ok("empty old_string is rejected", (threw(() => strReplace(parseDoc("a\n"), "a.m
 ok("REGRESSION ragged indentation refuses the relaxed match rather than guessing",
   (threw(() => strReplace(parseDoc("# D\n\n    a\n      b\n"), "a.md", "a\nb", "a\nB", false)) || "").includes("did not appear verbatim"));
 
-/* ---------- edit_section ---------- */
+/* ---------- heading resolution ---------- */
 
 const DOC = "# Guide\n\nintro\n\n## Install\n\nstep one\n\n### Notes\n\ndeep\n\n## Usage\n\nrun it\n";
 
-ok("replace keeps the heading line", es(DOC, "Install", "replace", "NEW BODY").lf.includes("## Install\nNEW BODY"));
-ok("replace removes the nested sub-heading", !es(DOC, "Install", "replace", "NEW BODY").lf.includes("### Notes"));
-ok("replace leaves the following section intact", es(DOC, "Install", "replace", "NEW BODY").lf.includes("## Usage\n\nrun it"));
-ok("replace leaves one blank line before the next heading", /NEW BODY\n\n## Usage/.test(es(DOC, "Install", "replace", "NEW BODY").lf));
-ok("delete removes heading and body", !es(DOC, "Install", "delete", undefined).lf.includes("step one"));
-ok("delete takes nested sub-headings with it", !es(DOC, "Install", "delete", undefined).lf.includes("### Notes"));
-ok("delete keeps sibling sections", es(DOC, "Install", "delete", undefined).lf.includes("## Usage"));
-ok("append inserts inside the section", /deep\nappended line/.test(es(DOC, "Notes", "append", "appended line").lf));
-ok("append does not cross the next heading", (() => {
-  const t = es(DOC, "Notes", "append", "appended line").lf;
-  return t.indexOf("appended line") < t.indexOf("## Usage");
-})());
-ok("prepend inserts right after the heading", /## Usage\nfirst!/.test(es(DOC, "Usage", "prepend", "first!").lf));
-ok("delete with content is rejected", (threw(() => editSection(parseDoc(DOC), "a.md", "Usage", "delete", "x")) || "").includes("does not take content"));
-ok("replace without content is rejected", (threw(() => editSection(parseDoc(DOC), "a.md", "Usage", "replace", undefined)) || "").includes("requires content"));
-
-ok("repeated appends do not drift", (() => {
-  let d = parseDoc(DOC);
-  for (let i = 0; i < 4; i++) d = editSection(d, "a.md", "Notes", "append", "line").doc;
-  return !/\n\n\n/.test(render(d)) && (render(d).match(/line/g) || []).length === 4;
-})());
+ok("a section includes its sub-headings", /^## Install\n[\s\S]*### Notes\n\ndeep/.test(sec(DOC, "Install")), sec(DOC, "Install"));
+ok("a section stops at the next heading of its level", !sec(DOC, "Install").includes("## Usage"));
+ok("a deeper section stops at a shallower heading", !sec(DOC, "Notes").includes("## Usage"));
 
 {
   const dup = "# Guide\n\n## Install\n\n### Notes\na\n\n## Appendix\n\n### Notes\nb\n";
-  const msg = threw(() => editSection(parseDoc(dup), "a.md", "Notes", "replace", "x"));
+  const msg = threw(() => sec(dup, "Notes"));
   ok("ambiguous heading is an error, not first-match-wins", msg.includes("matches 2 headings"), msg);
   ok("ambiguity lists breadcrumbs", msg.includes("Guide > Install > Notes"), msg);
-  ok("breadcrumb resolves to one section", es(dup, "Guide > Appendix > Notes", "replace", "PICKED").lf.includes("PICKED"));
-  ok("occurrence index resolves to one section", es(dup, "Notes#1", "replace", "IDX").lf.includes("IDX"));
+  ok("breadcrumb resolves to one section", sec(dup, "Guide > Appendix > Notes") === "### Notes\nb");
+  ok("occurrence index resolves to one section", sec(dup, "Notes#1").startsWith("### Notes\na"));
   // REGRESSION: breadcrumb ancestors must match in order, not as an unordered set.
-  ok("REGRESSION reversed breadcrumb does not resolve",
-    (threw(() => editSection(parseDoc(dup), "a.md", "Notes > Appendix", "replace", "x")) || "").includes("No heading matched"));
+  ok("REGRESSION reversed breadcrumb does not resolve", (threw(() => sec(dup, "Notes > Appendix")) || "").includes("No heading matched"));
 }
 
 // REGRESSION: `#N` and `>` were parsed before checking for a heading with that literal text,
-// so `## Issue #42` was unaddressable and `Notes #2` silently edited a different section.
+// so `## Issue #42` was unaddressable and `Notes #2` silently resolved to a different section.
 {
   const iss = "# Doc\n\n## Issue #42\n\nbody\n\n## Other\n\nx\n";
-  ok("REGRESSION a heading literally containing #42 is addressable", es(iss, "Issue #42", "replace", "FIXED").lf.includes("FIXED"));
-  ok("REGRESSION editing it does not touch the sibling", es(iss, "Issue #42", "replace", "FIXED").lf.includes("## Other\n\nx"));
+  ok("REGRESSION a heading literally containing #42 is addressable", sec(iss, "Issue #42") === "## Issue #42\n\nbody\n");
   const gt = "# A > B\nfirst\n\n# A\n\n## B\nsecond\n";
-  const r = es(gt, "A > B", "replace", "PICKED");
-  ok("REGRESSION a heading literally containing > is addressable", /# A > B\nPICKED/.test(r.lf), JSON.stringify(r.lf));
+  ok("REGRESSION a heading literally containing > is addressable", sec(gt, "A > B") === "# A > B\nfirst\n", JSON.stringify(sec(gt, "A > B")));
   const amb = "## Notes\nfirst\n\n## Notes #2\nliteral\n\n## Notes\nthird\n";
-  ok("REGRESSION literal 'Notes #2' targets the literal heading", /## Notes #2\nPICKED/.test(es(amb, "Notes #2", "replace", "PICKED").lf));
+  ok("REGRESSION literal 'Notes #2' targets the literal heading", sec(amb, "Notes #2").startsWith("## Notes #2\nliteral"));
 }
-
-// REGRESSION: JS trim() treats NBSP/U+3000 as blank; markdown does not.
-ok("REGRESSION an NBSP-only line is not deleted by append",
-  es("## A\n\npara\n \n\n## B\n\nb\n", "A", "append", "added").lf.includes(" "),
-  JSON.stringify(es("## A\n\npara\n \n\n## B\n\nb\n", "A", "append", "added").lf));
-ok("REGRESSION a U+3000-only line is not deleted",
-  es("## A\n\npara\n　\n\n## B\n\nb\n", "A", "append", "added").lf.includes("　"));
 
 {
   const fenced = "# A\n\n```\n## Fake\n```\n\n## Real\nx\n";
-  const msg = threw(() => editSection(parseDoc(fenced), "a.md", "Fake", "replace", "x"));
+  const msg = threw(() => sec(fenced, "Fake"));
   ok("heading inside a fence is not addressable", msg.includes("No heading matched"), msg);
   ok("not-found lists the real headings", msg.includes("Real"), msg);
 }
-ok("unclosed fence gets its own diagnostic",
-  (threw(() => editSection(parseDoc("# A\n\n```\n## Fake\n"), "a.md", "Fake", "replace", "x")) || "").includes("unclosed"));
+ok("unclosed fence gets its own diagnostic", (threw(() => sec("# A\n\n```\n## Fake\n", "Fake")) || "").includes("unclosed"));
+ok("front matter is not addressable as a section",
+  (threw(() => sec("---\ntitle: x\n---\n\n## Real\nbody\n", "title: x")) || "").includes("No heading matched"));
+
+/* ---------- what an edit changed ---------- */
+
 {
-  const fm = "---\ntitle: x\n---\n\n## Real\nbody\n";
-  ok("front matter is left byte-identical", es(fm, "Real", "replace", "NEW").out.startsWith("---\ntitle: x\n---\n"));
-  ok("front matter is not addressable as a section",
-    (threw(() => editSection(parseDoc(fm), "a.md", "title: x", "replace", "x")) || "").includes("No heading matched"));
+  const same = (r, added, removed) => JSON.stringify(r) === JSON.stringify({ added, removed });
+  ok("a changed line is one added and one removed", same(lineDelta(["a", "b", "c"], ["a", "B", "c"]), [1], 1));
+  ok("an inserted line is added only", same(lineDelta(["a", "c"], ["a", "b", "c"]), [1], 0));
+  ok("a deleted line is removed only", same(lineDelta(["a", "b", "c"], ["a", "c"]), [], 1));
+  ok("no change is nothing", same(lineDelta(["a", "b"], ["a", "b"]), [], 0));
+  const before = Array.from({ length: 100 }, (_, i) => `line ${i}`);
+  const after = [...before];
+  after[2] = "two";
+  after[97] = "ninety-seven";
+  ok("edits far apart in one file are reported as separate lines", same(lineDelta(before, after), [2, 97], 2), JSON.stringify(lineDelta(before, after)));
 }
 
 /* ---------- delta invariants ---------- */
@@ -249,7 +227,7 @@ ok("a pre-existing unclosed fence is not blamed on this edit",
   threw(() => deltaInvariants("# A\n```\nx\n", "# A\n```\nx\ny\n", "a.md", false)) === null);
 ok("destroying front matter is rejected",
   (threw(() => deltaInvariants("---\na: 1\n---\n# T\n", "# T\n", "a.md", false)) || "").includes("front matter"));
-ok("removing a heading warns rather than blocking", deltaInvariants("# A\n\n## B\nx\n", "# A\n", "a.md", false).length === 1);
+ok("removing a heading is allowed", threw(() => deltaInvariants("# A\n\n## B\nx\n", "# A\n", "a.md", false)) === null);
 
 // REGRESSION: a file being created has no delta, so it must not be blamed for "gaining"
 // front matter — that made every Jekyll/Hugo/Obsidian note impossible to create.
@@ -257,7 +235,6 @@ ok("REGRESSION creating a file with front matter is allowed",
   threw(() => deltaInvariants("", "---\ntitle: hello\n---\n\n# Hello\n", "a.md", true)) === null);
 ok("REGRESSION creating a file that ends inside a fence is allowed",
   threw(() => deltaInvariants("", "# F\n\n```js\nconst x = 1;\n", "a.md", true)) === null);
-ok("REGRESSION creating a file emits no spurious heading warning", deltaInvariants("", "# A\n\n## B\n", "a.md", true).length === 0);
 
 console.log(`${pass}/${pass + fail} passed`);
 process.exitCode = fail ? 1 : 0;

@@ -7,10 +7,10 @@ Claude authenticates with OAuth 2.1 + DCR (which the connector form requires). E
 consent secret selects their own GitHub PAT and their own account. Zero runtime dependencies, no
 database, all state in memory.
 
-This is **not** a GitHub MCP passthrough. It exposes seven tools and nothing else. Four of them,
-`glob`, `grep`, `read` and `commit_edits`, are declared but answer "not built yet".
+This is **not** a GitHub MCP passthrough. It exposes seven tools and nothing else. Three of them,
+`glob`, `grep` and `read`, are declared but answer "not built yet".
 `docs/tool-interface.md` specifies every tool's results and how they are cut, including the
-changes still to build in the other three.
+changes still to build in `history`, `show_commit` and `create_repo`.
 
 ## The tools
 
@@ -21,7 +21,7 @@ changes still to build in the other three.
 | `read` | Not built yet. Reads whole files, a line window or one section by heading. Read-only. |
 | `history` | Recent commits — who made each, when, and the message. Optional path filter. Read-only. |
 | `show_commit` | One commit — who made it, the message, and per-file diff. Read-only. |
-| `commit_edits` | Not built yet. Applies an ordered list of edits and pushes them as **one** commit. The only tool that edits markdown. |
+| `commit_edits` | Applies an ordered list of edits and pushes them as **one** commit. The only tool that edits markdown. |
 | `create_repo` | Creates a repository and seeds it with its own `INDEX.md`. Tagging it `remote-context` is not built yet. |
 
 Every tool except `create_repo` **requires** `repo`: a bare name (`"notes"`) or `"owner/name"`.
@@ -214,10 +214,9 @@ Both people add the same URL; the secret each types binds their session to their
 
 ```bash
 npm install && npm run build
-npm run test:unit       # 98 assertions: scanner, edit ops, byte fidelity — no network
+npm run test:unit       # 85 assertions: scanner, text edits, line deltas, byte fidelity — no network
 
-# integration against a stateful fake GitHub; fails for now, because it still calls
-# the removed tools and the ones not built yet
+# integration: 238 assertions against a stateful fake GitHub
 USER1_NAME=alice USER1_SECRET=secret-alice USER1_PAT=pat-alice \
 USER2_NAME=bob   USER2_SECRET=secret-bob   USER2_PAT=pat-bob \
 USER3_NAME=frank USER3_SECRET=secret-frank USER3_PAT=pat-frank \

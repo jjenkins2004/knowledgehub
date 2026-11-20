@@ -1,10 +1,10 @@
 # Tool interface
 
-Status: interface only. The definitions models see (names, arguments, descriptions) are in
-`TOOLS` in `src/mcp.ts`. `glob`, `grep`, `read` and `commit_edits` answer "not built yet".
-`history`, `show_commit` and `create_repo` run their old code, and the changes this file gives
-for them are still to build. This file specifies what every result looks like and how it is cut,
-which the descriptions only summarize. Examples below are shortened.
+Status: `commit_edits` is built as this file gives it, and `glob`, `grep` and `read` answer "not
+built yet". `history`, `show_commit` and `create_repo` run their old code, and the changes this
+file gives for them are still to build. The definitions models see (names, arguments,
+descriptions) are in `TOOLS` in `src/mcp.ts`. This file specifies what every result looks like
+and how it is cut, which the descriptions only summarize. Examples below are shortened.
 
 The design of `glob`, `grep` and `read` comes from three blind trials. Agents that saw only the
 handshake and these definitions ran 17 tasks over copies of the four context repos: facts deep in
@@ -28,7 +28,7 @@ and `show_commit` still cuts at 100,000.
 **Errors** name the path or repo and the next step, e.g.
 `companies/x.md does not exist in recruiting; find it with glob.` An error names GitHub only when
 the fix is in GitHub's settings, such as a token missing a permission. GitHub's own messages never
-reach the model bare: 10 of the 58 errors in past sessions were a lone `Not Found`.
+reach the model bare.
 
 No result carries a footer.
 
@@ -145,6 +145,7 @@ edit to the same file sees the earlier one's result. Up to 100 edits, and every 
   that exists without it is refused, and so is a `sha` that no longer matches, so an edit never
   replaces or deletes text the model has not seen. A `sha` for a file that does not exist is
   refused too.
+- A whole-file write ends with a newline; one is added when non-empty content has none.
 - An edit with fields from two kinds, or a field no kind has, is refused. claude.ai doesn't enforce
   the schema, so the server checks.
 
@@ -152,28 +153,34 @@ Result:
 
     recruiting: saved as 3f9c2a1 "Log Palantir onsite"
 
-    pipeline.md · blob <40 hex>
+    pipeline.md · +1 -1 · blob <40 hex>
       66: - **Wed 2026-11-18, 10:30-11:15 PST**: Palantir onsite, 4 rounds
     companies/anduril.md · created · 41 lines · blob <40 hex>
     notes.md · replaced · 120 lines · blob <40 hex>
     old.md · deleted
 
-A file changed by text edits lists the lines those edits produced, numbered as the file now
-stands. The blob is the file's new SHA, so a later replace or delete needs no new read. When the
-changed lines do not fit the budget, a file ends with
+A file changed by text edits gives how many lines were added and removed, then lists the added
+lines, numbered as the file now stands; a line over 500 characters is shortened and ends
+`… [+N chars]`. The blob is the file's new SHA, so a later replace or delete needs no new read.
+Every file's header is shown; when the added lines do not fit the budget, a file ends with
 `… N more changed lines; read the file to see them`.
 
 A failure saves nothing and lists every edit that could not apply, so a batch with three defects
 costs one round:
 
-    recruiting: nothing was saved; 2 of 5 edits could not apply.
-    edits[1] pipeline.md: old_string is not in the file. Read the lines you mean and copy them exactly.
-    edits[3] notes.md: the file changed since it was read (its blob is now <40 hex>). Read it again.
+    Nothing was saved; 2 of 5 edits could not apply.
 
-Other refusals read the same way:
+    edits[1] pipeline.md: No replacement was performed: old_string did not appear verbatim in pipeline.md. The text must match exactly, including whitespace and indentation.
 
-    edits[0] companies/anduril.md: the file already exists. Read it and pass its sha to replace it, or change it with old_string.
-    edits[2] pipeline.md: old_string appears 5 times (lines 12, 40, 66, 90, 131). Add lines around it so it matches once, or set replace_all.
+    edits[3] notes.md: notes.md changed since it was read (its blob is now <40 hex>). Read it again.
+
+A malformed edit, such as one mixing two kinds, is refused before any edit is tried, and only the
+first is named.
+
+An `old_string` that is not in the file also lists the lines that nearly match. Other refusals read the same way:
+
+    edits[0] companies/anduril.md: companies/anduril.md already exists. Read it and pass its sha to replace it, or change it with old_string.
+    edits[2] pipeline.md: Found 5 matches for old_string in pipeline.md (lines 12, 40, 66, 90, 131). Provide more surrounding context to target one, or set replace_all=true to change all 5.
 
 ## history
 

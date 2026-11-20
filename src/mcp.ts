@@ -1,7 +1,22 @@
 /* MCP server: JSON-RPC dispatch and the tools this server exposes.
    No GitHub tool is proxied. This server terminates MCP itself. */
 
-import { Ctx, REPO_NAME_RE, ToolError, User, createRepo, history, listRepos, resolveRepo, showCommit, validateReadPath } from "./github.js";
+import {
+  CommitResult,
+  Ctx,
+  Edit,
+  REPO_NAME_RE,
+  ToolError,
+  User,
+  commitEdits,
+  createRepo,
+  history,
+  listRepos,
+  resolveRepo,
+  showCommit,
+  validatePath,
+  validateReadPath,
+} from "./github.js";
 
 const KNOWN_VERSIONS = ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
 const FALLBACK_VERSION = "2025-06-18";
@@ -267,6 +282,80 @@ function str(v: unknown, field: string): string {
   return v;
 }
 
+const plural = (n: number, word: string) => `${n.toLocaleString()} ${n === 1 ? word : word + "s"}`;
+
+/** The result budget docs/tool-interface.md sets, and says why it is 60,000. history and show_commit
+    still cut at RESULT_CAP. */
+const RESULT_BUDGET = 60_000;
+const LINE_CAP = 500;
+/** Room kept per file for the newline before its header and its "… N more changed lines" line. */
+const TAIL_ROOM = 80;
+const clipLine = (s: string) => {
+  if (s.length <= LINE_CAP) return s;
+  // Never end on the first half of a surrogate pair: a lone one makes the result invalid text.
+  const cut = /[\uD800-\uDBFF]/.test(s.charAt(LINE_CAP - 1)) ? LINE_CAP - 1 : LINE_CAP;
+  return `${s.slice(0, cut)}… [+${(s.length - cut).toLocaleString()} chars]`;
+};
+
+const TEXT_FIELDS = ["old_string", "new_string", "replace_all"];
+const EDIT_FIELDS = new Set(["path", "sha", "content", "delete", ...TEXT_FIELDS]);
+
+/** Which fields an edit has decides its kind. claude.ai does not enforce the schema, so a stray
+    or mixed field would otherwise be dropped silently. */
+function coerceEdit(raw: unknown, i: number): Edit {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new ToolError(`edits[${i}] must be an object.`);
+  const e = raw as Record<string, unknown>;
+  const unknown = Object.keys(e).filter((k) => !EDIT_FIELDS.has(k));
+  if (unknown.length) {
+    throw new ToolError(
+      `edits[${i}] has unknown field(s): ${unknown.join(", ")}. An edit takes path plus old_string and new_string, content, or delete.`
+    );
+  }
+  const path = validatePath(e.path);
+  const isText = TEXT_FIELDS.some((k) => k in e);
+  const kinds = [isText, "content" in e, "delete" in e].filter(Boolean).length;
+  if (!kinds) throw new ToolError(`edits[${i}] needs old_string and new_string to change text, content to write the whole file, or delete: true.`);
+  if (kinds > 1) throw new ToolError(`edits[${i}] mixes two kinds of edit. Use old_string and new_string, content, or delete, one kind per edit.`);
+  const sha = e.sha === undefined ? undefined : str(e.sha, `edits[${i}].sha`);
+  if (sha !== undefined && !/^[0-9a-f]{40}$/.test(sha)) throw new ToolError(`edits[${i}].sha must be the 40-character blob sha that read or a commit_edits result gave (got "${sha}").`);
+
+  if (isText) {
+    if (sha !== undefined) throw new ToolError(`edits[${i}] changes text, which takes no sha; sha goes with content or delete.`);
+    if (e.replace_all !== undefined && typeof e.replace_all !== "boolean") throw new ToolError(`edits[${i}].replace_all must be true or false.`);
+    return { path, old_string: str(e.old_string, `edits[${i}].old_string`), new_string: str(e.new_string, `edits[${i}].new_string`), replace_all: e.replace_all === true };
+  }
+  if ("content" in e) return { path, content: str(e.content, `edits[${i}].content`), sha };
+  if (e.delete !== true) throw new ToolError(`edits[${i}].delete must be true.`);
+  if (sha === undefined) throw new ToolError(`edits[${i}] deletes ${path}, which needs its sha from read or a commit_edits result so a file is never deleted unseen.`);
+  return { path, delete: true, sha };
+}
+
+/** Each changed file with its new blob, then the lines its text edits produced. Every header is
+    shown; the lines share what is left of the budget, in file order. */
+function savedText(label: string, message: string, r: CommitResult): string {
+  const head = (f: CommitResult["files"][number]) =>
+    f.kind === "deleted" ? `${f.path} · deleted`
+    : f.kind === "edited" ? `${f.path} · +${f.added.length} -${f.removed} · blob ${f.blob}`
+    : `${f.path} · ${f.kind} · ${plural(f.lines, "line")} · blob ${f.blob}`;
+  const top = `${label}: saved as ${r.sha.slice(0, 7)} "${message.split("\n")[0]}"\n`;
+  let left = RESULT_BUDGET - top.length - r.files.reduce((n, f) => n + head(f).length + TAIL_ROOM, 0);
+  let out = top;
+  for (const f of r.files) {
+    out += `\n${head(f)}`;
+    if (f.kind !== "edited") continue;
+    let shown = 0;
+    for (const l of f.added) {
+      const row = `\n  ${l.n}: ${clipLine(l.text)}`;
+      if (row.length > left) break;
+      out += row;
+      left -= row.length;
+      shown++;
+    }
+    if (shown < f.added.length) out += `\n  … ${plural(f.added.length - shown, "more changed line")}; read the file to see them`;
+  }
+  return out;
+}
+
 /* ---------------- tool execution ---------------- */
 
 async function callTool(user: User, name: string, args: Record<string, unknown>) {
@@ -276,8 +365,19 @@ async function callTool(user: User, name: string, args: Record<string, unknown>)
 
   const ctx = await resolveRepo(user, args.repo);
 
-  if (name === "glob" || name === "grep" || name === "read" || name === "commit_edits") {
+  if (name === "glob" || name === "grep" || name === "read") {
     return toolError(`${name} is not built yet on this server.`);
+  }
+
+  if (name === "commit_edits") {
+    const message = str(args.message, "message");
+    // The schema advertises these bounds; nothing else enforces them.
+    if (!message.trim()) throw new ToolError("message must not be empty.");
+    if (message.length > 2000) throw new ToolError(`message is ${message.length} characters; the maximum is 2000.`);
+    if (!Array.isArray(args.edits) || !args.edits.length) throw new ToolError("edits must be a non-empty array.");
+    if (args.edits.length > 100) throw new ToolError(`edits has ${args.edits.length} edits; the maximum is 100. Split it into several calls.`);
+    const edits = args.edits.map(coerceEdit);
+    return text(savedText(args.repo as string, message, await commitEdits(ctx, message, edits)));
   }
 
   if (name === "history") {
@@ -344,7 +444,7 @@ async function createRepoTool(user: User, args: Record<string, unknown>) {
   let out = `Created ${r.repo} (${r.private ? "private" : "public"})\n${r.url}`;
   if (r.seeded) {
     out +=
-      `\n\nSeeded ${r.seeded.path} on ${r.branch} in commit ${r.seeded.sha.slice(0, 7)}\n${r.seeded.url}\n\n` +
+      `\n\nSeeded ${r.seeded.path} on ${r.branch} in commit ${r.seeded.sha.slice(0, 7)}\n\n` +
       `Reachable now: pass repo:"${name}" to glob, grep, read and commit_edits. No reconfiguration is needed.`;
   } else {
     out +=

@@ -2,7 +2,8 @@
    PLAN is entirely non-mutative: any failure aborts having issued only GETs.
    EXECUTE is 3 mutative requests regardless of how many files changed. */
 
-import { Doc, EditError, Scan, deltaInvariants, editSection, parseDoc, render, scanHeadings, sectionSpan, strReplace } from "./md.js";
+import { createHash } from "node:crypto";
+import { Doc, EditError, Scan, deltaInvariants, lineDelta, parseDoc, render, scanHeadings, sectionSpan, strReplace } from "./md.js";
 
 export const GITHUB_API_URL = (process.env.GITHUB_API_URL || "https://api.github.com").replace(/\/+$/, "");
 
@@ -24,11 +25,15 @@ export type User = {
   pat: string;
 };
 
+/** One edit in a commit_edits call. Which fields it has decides what it does: change text, write a
+    whole file, or delete one. */
 export type Edit =
-  | { op: "write"; path: string; content: string; mode?: "create" | "overwrite" | "append"; expect_sha?: string }
-  | { op: "str_replace"; path: string; old_string: string; new_string: string; replace_all?: boolean; expect_sha?: string }
-  | { op: "edit_section"; path: string; heading: string; mode: "replace" | "append" | "prepend" | "delete"; content?: string; expect_sha?: string }
-  | { op: "delete"; path: string; expect_sha: string };
+  | { path: string; old_string: string; new_string: string; replace_all: boolean }
+  | { path: string; content: string; sha?: string }
+  | { path: string; delete: true; sha: string };
+
+/** The git blob sha of these bytes, the same one GitHub assigns them. */
+export const blobSha = (bytes: Buffer) => createHash("sha1").update(`blob ${bytes.length}\0`).update(bytes).digest("hex");
 
 export class ToolError extends Error {}
 // A function declaration, not a const arrow: TS only applies never-return control-flow
@@ -58,7 +63,10 @@ async function gh(ctx: Ctx, path: string, init: { method?: string; body?: unknow
       body: init.body === undefined ? undefined : JSON.stringify(init.body),
     });
   } catch (err) {
-    bail(`Could not reach GitHub (${err instanceof Error ? err.message : String(err)}). Nothing was committed.`);
+    bail(
+      `Could not connect (${err instanceof Error ? err.message : String(err)}). Try again in a minute; if this was a ` +
+        `commit_edits call, check history first, since the save may have gone through.`
+    );
   }
   const text = await res.text();
   let body: any = null;
@@ -71,11 +79,11 @@ async function gh(ctx: Ctx, path: string, init: { method?: string; body?: unknow
 }
 
 /** GitHub hides repo existence from tokens that cannot see it, so 404 is never "no such repo".
-    `read` suppresses the "Nothing was committed" tail, which is nonsense from a read-only tool
-    and reads as a failed write. */
+    `read` suppresses the "Nothing was saved" tail, which is nonsense from a read-only tool and
+    reads as a failed write. */
 function classify(ctx: Ctx, r: GhRes, what: string, read = false): never {
   const msg = typeof r.body?.message === "string" ? r.body.message : r.text.slice(0, 200);
-  const tail = read ? "" : " Nothing was committed.";
+  const tail = read ? "" : " Nothing was saved.";
   if (r.status === 401) {
     bail(`The configured GitHub PAT was rejected (401) while ${what}. It may have expired or been revoked.${tail}`);
   }
@@ -604,7 +612,7 @@ export type CreateRepoResult = {
   url: string;
   private: boolean;
   branch: string;
-  seeded: { sha: string; url: string; path: string } | null;
+  seeded: { sha: string; path: string } | null;
   seedError: string | null;
 };
 
@@ -653,8 +661,8 @@ export async function createRepo(
   const seedPath = "INDEX.md";
   const body = `# ${name}\n\n${overview.replace(/\s+$/, "")}\n`;
   try {
-    const commit = await commitEdits(child, `Add ${seedPath}`, [{ op: "write", path: seedPath, content: body, mode: "create" }]);
-    return { repo, url, private: !!r.body?.private, branch: commit.branch, seeded: { sha: commit.sha, url: commit.url, path: seedPath }, seedError: null };
+    const commit = await commitEdits(child, `Add ${seedPath}`, [{ path: seedPath, content: body }]);
+    return { repo, url, private: !!r.body?.private, branch, seeded: { sha: commit.sha, path: seedPath }, seedError: null };
   } catch (err) {
     return { repo, url, private: !!r.body?.private, branch, seeded: null, seedError: err instanceof Error ? err.message : String(err) };
   }
@@ -667,13 +675,31 @@ type Working = {
   doc: Doc;
   baseRaw: string;
   base?: TreeEntry;
-  notes: string[];
-  deleted: boolean;
-  created: boolean;
   existedInBase: boolean;
+  /** Whether the file exists at this point in the batch. */
+  present: boolean;
+  /** A whole-file write replaced the text the batch started from. */
+  rewritten: boolean;
+  /** A sha in this batch matched the file's blob, so its text was seen. */
+  seen: boolean;
 };
 
-export type CommitResult = { sha: string; url: string; branch: string; changed: string[]; deleted: string[]; notes: string[]; warnings: string[] };
+/** One file a commit changed, as the commit_edits result reports it. `blob` is the file's new
+    sha, which a later replace or delete can pass without reading the file again. */
+export type SavedFile =
+  | { path: string; kind: "deleted" }
+  | { path: string; kind: "created" | "replaced"; lines: number; blob: string }
+  | { path: string; kind: "edited"; blob: string; added: { n: number; text: string }[]; removed: number };
+
+export type CommitResult = { sha: string; files: SavedFile[] };
+
+/** How the result reports a file written whole. */
+const written = (path: string, kind: "created" | "replaced", out: string): SavedFile => ({
+  path,
+  kind,
+  lines: out === "" ? 0 : parseDoc(out).lines.length,
+  blob: blobSha(Buffer.from(out, "utf8")),
+});
 
 type Attempt =
   | { kind: "done"; result: CommitResult }
@@ -713,87 +739,81 @@ export async function commitEdits(ctx: Ctx, message: string, edits: Edit[]): Pro
     // Pinned snapshot: content comes from the blob sha listed in THIS tree, never from
     // /contents?ref=branch, which resolves live and could hand back a newer commit.
     const working = new Map<string, Working>();
-    const errors: string[] = [];
+    const unreadable = new Map<string, string>(); // path -> why none of its edits can apply
     for (const p of touched) {
       const base = index.get(p);
       let raw = "";
-      if (base && edits.some((e) => e.path === p && e.op !== "delete")) {
+      if (base && edits.some((e) => e.path === p && !("delete" in e))) {
         if (base.type !== "blob" || base.mode === "120000" || base.mode === "160000") {
-          errors.push(`${p} is a symlink or submodule entry, not a regular file. Refusing to write it as text.`);
+          unreadable.set(p, `${p} is a symlink or submodule entry, not a regular file. Refusing to write it as text.`);
           continue;
         }
         const blob = await gh(ctx, `/repos/${ctx.repo}/git/blobs/${base.sha}`);
         if (blob.status !== 200) classify(ctx, blob, `reading ${p}`);
         if (blob.body.encoding !== "base64") {
-          errors.push(`${p} came back with encoding "${blob.body.encoding}"; refusing to edit it.`);
+          unreadable.set(p, `${p} came back with encoding "${blob.body.encoding}"; refusing to edit it.`);
           continue;
         }
         raw = Buffer.from(String(blob.body.content).replace(/\s/g, ""), "base64").toString("utf8");
       }
-      working.set(p, { path: p, doc: parseDoc(raw), baseRaw: raw, base, notes: [], deleted: false, created: false, existedInBase: !!base });
+      working.set(p, { path: p, doc: parseDoc(raw), baseRaw: raw, base, existedInBase: !!base, present: !!base, rewritten: false, seen: false });
     }
 
     const snapshot = new Map<string, string | null>(touched.map((p) => [p, index.get(p)?.sha ?? null]));
     const fresh = new Map<string, string>(touched.map((p) => [p, working.get(p)?.baseRaw ?? ""]));
 
-    // On a retry, refuse if anything this batch TOUCHES moved. Without this the ops that carry
-    // no expect_sha (edit_section, str_replace, append) silently re-apply over the colleague's
-    // new content and return a success receipt while destroying their work.
+    // On a retry, refuse if anything this batch TOUCHES moved. Without this, text edits, which
+    // carry no sha, silently re-apply over the colleague's new content and return a success
+    // receipt while destroying their work.
     if (prior) {
       const moved = touched.filter((p) => prior.snapshot.get(p) !== snapshot.get(p));
       if (moved.length) {
         const detail = moved
           .map((p) => {
-            const was = prior.snapshot.get(p);
-            const now = snapshot.get(p);
             const body = fresh.get(p) ?? "";
             const shown = body.length > 2000 ? body.slice(0, 2000) + "\n… (truncated)" : body;
-            return `• ${p} (${was ? was.slice(0, 8) + "…" : "absent"} → ${now ? now.slice(0, 8) + "…" : "deleted"})\n${shown}`;
+            return snapshot.get(p) ? `• ${p}, now blob ${snapshot.get(p)}:\n${shown}` : `• ${p}, now deleted`;
           })
           .join("\n\n");
         bail(
-          `Someone else pushed to ${ctx.repo}@${branch} while this commit was being prepared, and their change touches ` +
-            `${moved.length} of the file(s) in this batch. Nothing was committed — re-authoring is required so their work is not lost.\n\n` +
-            `Current content on ${branch}:\n\n${detail}`
+          `Someone else changed ${moved.length} of the files in this call while it was being saved. Nothing was saved, so ` +
+            `their work is not lost; redo the edits against their version:\n\n${detail}`
         );
       }
     }
 
     // Apply in array order against one working copy per path. Collect ALL failures.
+    const errors: string[] = [];
     for (let i = 0; i < edits.length; i++) {
       const e = edits[i]!;
       const w = working.get(e.path);
-      if (!w) continue;
+      if (!w) {
+        errors.push(`edits[${i}] ${e.path}: ${unreadable.get(e.path)}`);
+        continue;
+      }
       try {
-        applyOne(e, w, branch, headSha);
+        applyOne(e, w);
       } catch (err) {
-        errors.push(`edits[${i}] (${e.op} ${e.path}): ${err instanceof Error ? err.message : String(err)}`);
+        errors.push(`edits[${i}] ${e.path}: ${err instanceof Error ? err.message : String(err)}`);
       }
     }
 
-    if (errors.length) {
-      bail(
-        `Nothing was committed — ${errors.length} operation(s) could not be applied, and this tool is all-or-nothing.\n\n` +
-          errors.map((x) => `• ${x}`).join("\n\n")
-      );
-    }
+    if (errors.length) bail(`Nothing was saved; ${errors.length} of ${edits.length} edits could not apply.\n\n${errors.join("\n\n")}`);
 
     // Materialize. Still non-mutative: nothing is sent until every file has been validated.
     type Pending = { path: string; mode: string; content: string };
     const pending: Pending[] = [];
     const deletions: { path: string; mode: string }[] = [];
-    const changed: string[] = [];
-    const notes: string[] = [];
-    const warnings: string[] = [];
+    const files: SavedFile[] = [];
 
     for (const w of working.values()) {
-      if (w.deleted) {
+      if (!w.present) {
         deletions.push({ path: w.path, mode: w.base?.mode || "100644" });
-        notes.push(...w.notes);
+        files.push({ path: w.path, kind: "deleted" });
         continue;
       }
       let out = render(w.doc);
-      if (w.created && out && !out.endsWith("\n")) out += w.doc.eol;
+      if (w.rewritten && out && !out.endsWith("\n")) out += w.doc.eol;
       if (w.existedInBase && out === w.baseRaw) continue; // no effective change
       // A lone surrogate cannot be encoded as UTF-8 at all: Buffer.from would substitute U+FFFD
       // and silently commit mojibake, so refuse rather than corrupt.
@@ -801,17 +821,24 @@ export async function commitEdits(ctx: Ctx, message: string, edits: Edit[]): Pro
         errors.push(`${w.path} contains an unpaired surrogate (a half of a character, usually from slicing a string mid-emoji). Fix the content and retry.`);
         continue;
       }
-      warnings.push(...deltaInvariants(w.baseRaw, out, w.path, !w.existedInBase).map((x) => `${w.path}: ${x}`));
+      try {
+        deltaInvariants(w.baseRaw, out, w.path, !w.existedInBase);
+      } catch (err) {
+        errors.push(err instanceof Error ? err.message : String(err));
+        continue;
+      }
       pending.push({ path: w.path, mode: w.base?.mode || "100644", content: out });
-      changed.push(w.path);
-      notes.push(...w.notes);
+      if (!w.existedInBase || w.rewritten) files.push(written(w.path, w.existedInBase ? "replaced" : "created", out));
+      else {
+        const d = lineDelta(parseDoc(w.baseRaw).lines, w.doc.lines);
+        const added = d.added.map((i) => ({ n: i + 1, text: w.doc.lines[i]! }));
+        files.push({ path: w.path, kind: "edited", blob: blobSha(Buffer.from(out, "utf8")), added, removed: d.removed });
+      }
     }
 
-    if (errors.length) {
-      bail(`Nothing was committed — ${errors.length} file(s) could not be written.\n\n${errors.map((x) => `• ${x}`).join("\n\n")}`);
-    }
+    if (errors.length) bail(`Nothing was saved; ${errors.length} file(s) could not be written.\n\n${errors.join("\n\n")}`);
     if (!pending.length && !deletions.length) {
-      bail("No effective changes — the edits produce content identical to what is already on the branch. Nothing was committed.");
+      bail("No effective changes: the edits leave every file as it was. Nothing was saved.");
     }
 
     /* ---- PHASE 2: EXECUTE. Nothing above this line issued a mutative request. ---- */
@@ -846,23 +873,15 @@ export async function commitEdits(ctx: Ctx, message: string, edits: Edit[]): Pro
 
     if (patch.status === 422 && /not a fast forward/i.test(JSON.stringify(patch.body))) return { kind: "retry", snapshot, fresh };
     if ((patch.status === 403 || patch.status === 422) && isProtection(patch)) {
-      bail(`Branch ${branch} of ${ctx.repo} is protected: ${patch.body?.message || "changes must go through a pull request"}. Nothing was committed.`);
+      bail(
+        `${ctx.repo} is protected (${patch.body?.message || "changes must go through a pull request"}), so this tool cannot save to it. ` +
+          `Nothing was saved. Tell the user; the protection is set in the repo's settings on GitHub.`
+      );
     }
     if (patch.status !== 200) classify(ctx, patch, "updating the branch");
 
     rememberCommit(ctx, branch, newCommit.body.sha);
-    return {
-      kind: "done",
-      result: {
-        sha: newCommit.body.sha,
-        url: newCommit.body.html_url || `https://github.com/${ctx.repo}/commit/${newCommit.body.sha}`,
-        branch,
-        changed,
-        deleted: deletions.map((d) => d.path),
-        notes,
-        warnings,
-      },
-    };
+    return { kind: "done", result: { sha: newCommit.body.sha, files } };
   };
 
   const first = await attempt();
@@ -872,17 +891,17 @@ export async function commitEdits(ctx: Ctx, message: string, edits: Edit[]): Pro
   await new Promise((r) => setTimeout(r, 1500));
   const second = await attempt(first); // re-plans from scratch: fresh head, fresh tree, fresh blobs
   if (second.kind === "retry") {
-    bail(`${ctx.repo}@${branch} is moving faster than this commit can land — two pushes landed underneath it. Nothing was committed.`);
+    bail(`${ctx.repo} changed twice underneath this call while it was being saved. Nothing was saved; send it again.`);
   }
   return second.result;
 }
 
 /* Read-your-own-writes. GitHub's ref read goes briefly stale immediately after a push, so a
    commit made seconds ago may not be visible yet. Without this, an edit that follows another
-   edit plans against the PREVIOUS head: expect_sha checks compare against superseded blobs and
-   a file created moments ago reads as "not present on the branch". Keyed by repo+branch, not by
-   ctx: two identities pointed at the same repo must share it, or the second one waits out the
-   whole budget for a commit it never made and then fails with a manufactured error. */
+   edit plans against the PREVIOUS head: sha checks compare against superseded blobs and a file
+   created moments ago reads as not present. Keyed by repo+branch, not by ctx: two identities
+   pointed at the same repo must share it, or the second one waits out the whole budget for a
+   commit it never made and then fails with a manufactured error. */
 const lastCommit = new Map<string, { sha: string; at: number }>();
 const STALE_WINDOW_MS = 20_000;
 const refKey = (ctx: Ctx, branch: string) => `${ctx.repo}@${branch}`;
@@ -913,87 +932,41 @@ function isWellFormed(s: string): boolean {
     : !/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(s);
 }
 
-function applyOne(e: Edit, w: Working, branch: string, headSha: string): void {
-  const exists = () => !w.deleted && (w.existedInBase || w.created);
-  const shaGuard = (given: string | undefined, required: boolean) => {
-    if (required && !given) {
-      throw new EditError(
-        `requires expect_sha (the file's current blob SHA, returned by read_md and list_md). ` +
-          `Refusing to destroy a whole file that was not observed.`
-      );
-    }
-    if (given && w.base && given !== w.base.sha) {
-      throw new EditError(
-        `${w.path} changed on ${branch} since you read it (${given.slice(0, 8)}… → ${w.base.sha.slice(0, 8)}…). ` +
-          `Nothing was committed. Call read_md("${w.path}") and rebuild this operation against the current text.`
-      );
-    }
-    if (given && !w.base) throw new EditError(`${w.path} does not exist on ${branch} at ${headSha.slice(0, 7)}, so expect_sha cannot match.`);
+/** A given sha must match the file's blob as the call began. A whole-file write over a file that
+    existed then needs one, unless an earlier edit in the call already matched it; a delete always
+    carries one, which coerceEdit in mcp.ts requires. */
+function applyOne(e: Edit, w: Working): void {
+  const matchSha = (sha: string) => {
+    if (!w.base) throw new EditError(`${w.path} does not exist, so there is no sha to match. Leave sha out to create it.`);
+    if (sha !== w.base.sha) throw new EditError(`${w.path} changed since it was read (its blob is now ${w.base.sha}). Read it again.`);
+    w.seen = true;
   };
 
-  if (e.op === "write") {
-    const mode = e.mode || "create";
-    if (mode === "create") {
-      if (exists()) {
-        throw new EditError(
-          `${w.path} already exists${w.base ? ` (blob ${w.base.sha.slice(0, 8)}…)` : ""}. ` +
-            `Use mode=overwrite with expect_sha, or a str_replace / edit_section operation.`
-        );
-      }
-      if (e.expect_sha) throw new EditError("expect_sha applies only to mode=overwrite.");
-      // Provided content is authoritative, including its own BOM and line endings — otherwise a
-      // whole-file write inherits the old file's BOM and can produce a doubled one.
-      w.doc = parseDoc(e.content);
-      w.deleted = false;
-      w.created = true;
-      w.notes.push(`created ${w.path}`);
-    } else if (mode === "overwrite") {
-      if (!exists()) throw new EditError(`${w.path} does not exist on ${branch}. Use mode=create.`);
-      shaGuard(e.expect_sha, true);
-      w.doc = parseDoc(e.content);
-      w.notes.push(`overwrote ${w.path}`);
-    } else {
-      if (!exists()) throw new EditError(`${w.path} does not exist on ${branch}. Use mode=create.`);
-      if (e.expect_sha) shaGuard(e.expect_sha, false);
-      const add = parseDoc(e.content.replace(/\r\n/g, "\n"));
-      const lines = [...w.doc.lines];
-      const eols = [...w.doc.eols];
-      if (eols.length && eols[eols.length - 1] === "") eols[eols.length - 1] = w.doc.eol;
-      w.doc = parseDoc(w.doc.bom + lines.map((l, i) => l + (eols[i] ?? "")).join("") + add.lines.map((l, i) => l + (add.eols[i] ?? "")).join(""));
-      w.notes.push(`appended to ${w.path}`);
+  if ("delete" in e) {
+    if (!w.present) {
+      throw new EditError(w.existedInBase ? `${w.path} was already deleted by an earlier edit in this call.` : `${w.path} does not exist, so there is nothing to delete.`);
     }
+    if (!w.existedInBase) throw new EditError(`${w.path} was created by an earlier edit in this call; leave out every edit to it instead.`);
+    matchSha(e.sha);
+    w.present = false;
     return;
   }
 
-  if (e.op === "delete") {
-    if (!w.existedInBase) {
-      throw new EditError(
-        `${w.path} is not present on ${branch} at ${headSha.slice(0, 7)} — it may already be deleted. ` +
-          `GitHub rejects deleting a path that does not exist, and that would abort this whole batch.`
-      );
+  if ("content" in e) {
+    if (e.sha !== undefined) matchSha(e.sha);
+    else if (w.present && w.existedInBase && !w.seen) {
+      throw new EditError(`${w.path} already exists. Read it and pass its sha to replace it, or change it with old_string.`);
     }
-    shaGuard(e.expect_sha, true);
-    w.deleted = true;
-    w.notes.push(`deleted ${w.path}`);
+    // Provided content is authoritative, including its own BOM and line endings — otherwise a
+    // whole-file write inherits the old file's BOM and can produce a doubled one.
+    w.doc = parseDoc(e.content);
+    w.present = true;
+    w.rewritten = true;
     return;
   }
 
-  if (!exists()) throw new EditError(`${w.path} does not exist on ${branch} at ${headSha.slice(0, 7)}.`);
-  if (e.expect_sha) shaGuard(e.expect_sha, false);
-
-  if (e.op === "str_replace") {
-    const r = strReplace(w.doc, w.path, e.old_string, e.new_string, !!e.replace_all);
-    w.doc = r.doc;
-    w.notes.push(`${w.path}: ${r.note}`);
-    return;
-  }
-  if (e.op === "edit_section") {
-    const r = editSection(w.doc, w.path, e.heading, e.mode, e.content);
-    w.doc = r.doc;
-    w.notes.push(`${w.path}: ${r.note}`);
-    return;
-  }
-  throw new EditError(`unknown op "${(e as any).op}"`);
+  if (!w.present) throw new EditError(`${w.path} does not exist. Create it by writing its whole content.`);
+  w.doc = strReplace(w.doc, w.path, e.old_string, e.new_string, e.replace_all);
 }
 
 /** Walk a path segment by segment when the recursive tree came back truncated. */
@@ -1022,36 +995,30 @@ async function resolvePath(ctx: Ctx, treeSha: string, path: string): Promise<Tre
     three-request git-data path, and the test suite asserts that. */
 async function bootstrapEmptyRepo(ctx: Ctx, branch: string, message: string, edits: Edit[]): Promise<CommitResult> {
   const only = edits[0];
-  if (edits.length !== 1 || !only || only.op !== "write" || (only.mode || "create") !== "create") {
-    bail(
-      `${ctx.repo} has no commits yet, and GitHub's git API cannot write to a repository in that state — only a single-file ` +
-        `create can start it off. Nothing was committed. Send one write with mode="create" first (that becomes the initial ` +
-        `commit), then send the remaining ${Math.max(0, edits.length - 1)} operation(s) as a normal batch.`
-    );
+  if (edits.length !== 1 || !only || !("content" in only) || only.sha !== undefined) {
+    const next =
+      edits.length > 1
+        ? `Send one new file on its own first, then the other ${edits.length - 1} edit(s) in a second call.`
+        : "Send one edit that writes a new file's whole content.";
+    bail(`${ctx.repo} has no commits yet, so its first save can only create one file. Nothing was saved. ${next}`);
   }
 
   let content = render(parseDoc(only.content));
   if (content && !content.endsWith("\n")) content += "\n";
-  if (!isWellFormed(content)) bail(`${only.path} contains an unpaired surrogate. Nothing was committed.`);
+  if (!isWellFormed(content)) {
+    bail(`${only.path} contains an unpaired surrogate (half of a character, usually from slicing a string mid-emoji). Nothing was saved. Fix the content and retry.`);
+  }
 
   const r = await gh(ctx, `/repos/${ctx.repo}/contents/${only.path.split("/").map(encodeURIComponent).join("/")}`, {
     method: "PUT",
     body: { ...authored(ctx, message), content: Buffer.from(content, "utf8").toString("base64"), branch },
   });
   if (r.status === 422 && /sha/i.test(JSON.stringify(r.body || ""))) {
-    bail(`${only.path} already exists in ${ctx.repo}, which was reported as empty. Nothing was committed; retry.`);
+    bail(`${only.path} already exists in ${ctx.repo}, which was reported as empty. Nothing was saved; retry.`);
   }
   if (r.status !== 201) classify(ctx, r, `creating ${only.path} in the empty repository`);
 
   const sha: string = r.body?.commit?.sha || "";
   rememberCommit(ctx, branch, sha);
-  return {
-    sha,
-    url: r.body?.commit?.html_url || `https://github.com/${ctx.repo}/commit/${sha}`,
-    branch,
-    changed: [only.path],
-    deleted: [],
-    notes: [`initialized ${ctx.repo} on ${branch}`],
-    warnings: [],
-  };
+  return { sha, files: [written(only.path, "created", content)] };
 }

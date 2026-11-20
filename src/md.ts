@@ -1,7 +1,7 @@
 /* Markdown surgical edits. Pure functions, no I/O.
    The scanner is a real CommonMark block scanner, not a /^#{1,6}/ regex: front matter's
    closing `---` is a legal setext H2 underline, so a naive scan invents a phantom heading
-   named after the last YAML line and an agent would edit straight into the front matter.
+   named after the last YAML line, which read would then offer as a section.
 
    Documents are held as lines PLUS their individual terminators. Editing never rewrites the
    line endings of lines it did not touch, even in a file with mixed CRLF and LF. */
@@ -168,7 +168,7 @@ function build(bom: string, lines: string[], eols: string[], eol: "\n" | "\r\n")
     eol,
     lines,
     eols,
-    // The final newline belongs in the view: read_md shows it, so an old_string copied from the
+    // The final newline belongs in the view: read shows it, so an old_string copied from the
     // last line of a file can end with it.
     text: lines.join("\n") + (endedWithNewline ? "\n" : ""),
     endedWithNewline,
@@ -298,7 +298,7 @@ export function strReplace(
   oldString: string,
   newString: string,
   replaceAll: boolean
-): { doc: Doc; note: string } {
+): Doc {
   if (!oldString) fail("old_string must not be empty.");
   if (oldString === newString) fail("No replacement was performed: new_string and old_string must be different.");
 
@@ -317,8 +317,7 @@ export function strReplace(
   if (hits.length === 0) {
     const relaxed = relaxedFind(doc, needle);
     if (relaxed) {
-      const out = spliceRange(doc, relaxed.startLine, relaxed.endLine, relaxed.pad, repl);
-      return { doc: out, note: `matched after normalizing leading indentation (line ${relaxed.startLine + 1})` };
+      return spliceRange(doc, relaxed.startLine, relaxed.endLine, relaxed.pad, repl);
     }
     let msg =
       `No replacement was performed: old_string did not appear verbatim in ${path}. ` +
@@ -349,11 +348,7 @@ export function strReplace(
 
   const first = offsetToLine(starts, hits[0]!);
   const last = offsetToLine(starts, hits[hits.length - 1]! + needle.length);
-  const newDoc = rebuild(doc, out, first, last);
-  const note = replaceAll
-    ? `replaced ${hits.length} occurrence(s) at line(s) ${hits.map(lineAt).join(", ")}`
-    : `replaced 1 occurrence at line ${lineAt(hits[0]!)}`;
-  return { doc: newDoc, note };
+  return rebuild(doc, out, first, last);
 }
 
 /** Re-derive lines from an edited LF view, preserving the terminators of every line outside
@@ -489,79 +484,64 @@ function breadcrumb(scan: Scan, idx: number): string {
   return parts.join(" > ");
 }
 
-export function editSection(
-  doc: Doc,
-  path: string,
-  headingSpec: string,
-  mode: "replace" | "append" | "prepend" | "delete",
-  content: string | undefined
-): { doc: Doc; note: string } {
-  if (mode === "delete" && content !== undefined) fail("edit_section mode=delete does not take content.");
-  if (mode !== "delete" && content === undefined) fail(`edit_section mode=${mode} requires content.`);
-
-  const scan = scanHeadings(doc.lines);
-  const idx = resolveHeading(scan, headingSpec, path);
-  const span = sectionSpan(scan.headings, idx, doc.lines.length);
-  const label = scan.headings[idx]!.text || "(empty)";
-
-  const body = (content ?? "").replace(/\r\n/g, "\n");
-  const bodyLines = body === "" ? [] : body.replace(/\n+$/, "").split("\n");
-
-  if (mode === "delete") {
-    return {
-      doc: replaceLines(doc, span.start, span.end, []),
-      note: `deleted section "${label}" (${span.end - span.start} lines, from line ${span.start + 1})`,
-    };
-  }
-
-  let section = doc.lines.slice(span.bodyStart, span.end);
-  let note: string;
-
-  if (mode === "replace") {
-    note = `replaced body of "${label}" (${section.length} lines removed, ${bodyLines.length} added)`;
-    section = bodyLines;
-  } else if (mode === "prepend") {
-    note = `prepended ${bodyLines.length} line(s) after "${label}"`;
-    section = [...bodyLines, ...section];
-  } else {
-    while (section.length && isBlank(section[section.length - 1]!)) section.pop();
-    note = `appended ${bodyLines.length} line(s) to "${label}"`;
-    section = [...section, ...bodyLines];
-  }
-
-  // Exactly one blank line before whatever follows, but only when something follows.
-  if (doc.lines.slice(span.end).some((l) => !isBlank(l))) {
-    while (section.length && isBlank(section[section.length - 1]!)) section.pop();
-    section.push("");
-  }
-
-  return { doc: replaceLines(doc, span.bodyStart, span.end, section), note };
-}
-
 /** Two delta invariants only. Checked before AND after, so a pre-existing problem is never
     blamed on this edit. Skipped entirely for a file being created: a document that does not
     exist has no delta, and blaming it for "gaining" front matter makes every Jekyll/Hugo/
-    Obsidian note impossible to create. */
-export function deltaInvariants(before: string, after: string, path: string, isNew: boolean): string[] {
-  if (isNew) return [];
-  const warn: string[] = [];
+    Obsidian note impossible to create. A broken invariant throws EditError naming the path. */
+export function deltaInvariants(before: string, after: string, path: string, isNew: boolean): void {
+  if (isNew) return;
   const b = scanHeadings(before.split("\n"));
   const a = scanHeadings(after.split("\n"));
 
   if (a.unclosedFenceLine !== null && b.unclosedFenceLine === null) {
-    fail(
-      `${path} would end inside an unclosed code fence opened at line ${a.unclosedFenceLine + 1}. ` +
-        `Nothing was committed. Close the fence or adjust the edit.`
-    );
+    fail(`${path} would end inside an unclosed code fence opened at line ${a.unclosedFenceLine + 1}. Close the fence or adjust the edit.`);
   }
   if ((b.frontMatterEnd === null) !== (a.frontMatterEnd === null)) {
     fail(
       b.frontMatterEnd === null
-        ? `${path} would gain YAML front matter it did not have. Nothing was committed.`
-        : `${path} would lose its YAML front matter. Nothing was committed.`
+        ? `${path} would gain YAML front matter it did not have. Start the file with something other than a --- line.`
+        : `${path} would lose its YAML front matter. Keep the --- block at the top of the file.`
     );
   }
-  const d = a.headings.length - b.headings.length;
-  if (d !== 0) warn.push(`headings ${d > 0 ? `+${d}` : d}`);
-  return warn;
+}
+
+/* ---------------- what an edit changed ---------------- */
+
+/** Above this many cells, every line between the shared start and end counts as added or removed:
+    4M cells is 16 MB of table. */
+const LCS_CELLS = 4_000_000;
+
+/** The 0-based indexes of the lines in `after` that are not in `before`, and how many lines of
+    `before` are gone. Lines shared at the start and end are skipped, and the middle is diffed by
+    longest common subsequence, so edits far apart in one file are reported as separate lines. */
+export function lineDelta(before: string[], after: string[]): { added: number[]; removed: number } {
+  let head = 0;
+  while (head < before.length && head < after.length && before[head] === after[head]) head++;
+  let tail = 0;
+  while (
+    tail < before.length - head &&
+    tail < after.length - head &&
+    before[before.length - 1 - tail] === after[after.length - 1 - tail]
+  ) tail++;
+  const a = before.slice(head, before.length - tail);
+  const b = after.slice(head, after.length - tail);
+  if ((a.length + 1) * (b.length + 1) > LCS_CELLS) return { added: b.map((_, j) => head + j), removed: a.length };
+
+  // lcs[i * w + j] is the length of the longest common subsequence of a[i..] and b[j..].
+  const w = b.length + 1;
+  const lcs = new Uint32Array((a.length + 1) * w);
+  for (let i = a.length - 1; i >= 0; i--) {
+    for (let j = b.length - 1; j >= 0; j--) {
+      lcs[i * w + j] = a[i] === b[j] ? lcs[(i + 1) * w + j + 1]! + 1 : Math.max(lcs[(i + 1) * w + j]!, lcs[i * w + j + 1]!);
+    }
+  }
+  const added: number[] = [];
+  for (let i = 0, j = 0; j < b.length; ) {
+    if (i < a.length && a[i] === b[j]) {
+      i++;
+      j++;
+    } else if (i < a.length && lcs[(i + 1) * w + j]! >= lcs[i * w + j + 1]!) i++;
+    else added.push(head + j++);
+  }
+  return { added, removed: a.length - lcs[0]! };
 }
