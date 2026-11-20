@@ -128,7 +128,7 @@ ok("an untagged repo stays off the roster", !/^- code\b/m.test(hs), hs.slice(-30
 ok("a tagged repo whose bare name another visible repo shares is listed in full",
   /^- alice\/journal$/m.test(hs) && !/^- journal$/m.test(hs), hs.slice(-300));
 ok("the handshake never names GitHub", !/github/i.test(hs), hs);
-ok("the handshake names pull as the way in", /call pull on it/.test(hs), hs.slice(0, 300));
+ok("the handshake names INDEX.md and grep as the way in", /read its INDEX\.md and search it\s+with grep/.test(hs), hs.slice(0, 300));
 {
   const bobHs = (await initialize(BK)).body.result.instructions ?? "";
   ok("someone with no tagged repo is told none could be listed",
@@ -169,7 +169,11 @@ const list = (await rpc(A, "tools/list", {})).body.result.tools;
 const names = list.map((t) => t.name).sort();
 const TOOLS_BY_NAME = Object.fromEntries(list.map((t) => [t.name, t]));
 ok("EXACTLY the intended tools are exposed, no GitHub passthrough",
-  JSON.stringify(names) === JSON.stringify(["agent_instructions", "commit_edits", "create_repo", "history", "list_md", "overview", "read_md", "show_commit"]), JSON.stringify(names));
+  JSON.stringify(names) === JSON.stringify(["agent_instructions", "commit_edits", "create_repo", "glob", "grep", "history", "list_md", "overview", "read", "read_md", "show_commit"]), JSON.stringify(names));
+for (const t of ["glob", "grep", "read"]) {
+  const stub = await call(A, t, { pattern: "x", paths: ["guide.md"] });
+  ok(`${t} is declared but answers that it is not built yet`, stub.isError && /not built yet/.test(stub.text), stub.text.slice(0, 200));
+}
 ok("every tool has a title, object schema and annotations",
   list.every((t) => t.title && t.inputSchema?.type === "object" && t.inputSchema.additionalProperties === false && t.annotations));
 ok("reads are readOnlyHint, commit_edits is destructiveHint",

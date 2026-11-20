@@ -7,12 +7,18 @@ Claude authenticates with OAuth 2.1 + DCR (which the connector form requires). E
 consent secret selects their own GitHub PAT and their own account. Zero runtime dependencies, no
 database, all state in memory.
 
-This is **not** a GitHub MCP passthrough. It exposes eight tools and nothing else.
+This is **not** a GitHub MCP passthrough. It exposes eleven tools and nothing else. Three of them,
+`glob`, `grep` and `read`, are declared but answer "not built yet"; their results and how they
+are cut are specified in `docs/tool-interface.md`, and they replace `overview`, `list_md` and
+`read_md` once built.
 
 ## The tools
 
 | Tool | What it does |
 | --- | --- |
+| `glob` | Not built yet. Finds files by path pattern. Read-only. |
+| `grep` | Not built yet. Searches file text with a regular expression. Read-only. |
+| `read` | Not built yet. Reads whole files, a line window or one section by heading. Read-only. |
 | `overview` | One call to orient in a repository: its root `INDEX.md` verbatim plus every file path with its size. Read-only. |
 | `list_md` | Every .md file with byte size and git blob SHA, optionally with each file's heading outline. Read-only. |
 | `read_md` | One file's exact bytes — or several files in one call — each with its blob SHA and a heading outline with line ranges. Read-only. |
@@ -270,7 +276,7 @@ Both people add the same URL; the secret each types binds their session to their
 npm install && npm run build
 npm run test:unit       # 98 assertions: scanner, edit ops, byte fidelity — no network
 
-# integration: 279 assertions against a stateful fake GitHub
+# integration: 282 assertions against a stateful fake GitHub
 USER1_NAME=alice USER1_SECRET=secret-alice USER1_PAT=pat-alice \
 USER2_NAME=bob   USER2_SECRET=secret-bob   USER2_PAT=pat-bob \
 USER3_NAME=frank USER3_SECRET=secret-frank USER3_PAT=pat-frank \

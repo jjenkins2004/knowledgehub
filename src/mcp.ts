@@ -138,6 +138,104 @@ const REPO_PROP = {
 };
 
 export const TOOLS = [
+  // glob, grep and read are declared but not built; docs/tool-interface.md specifies their results
+  // and how they are cut.
+  {
+    name: "glob",
+    title: "Find files",
+    description:
+      "Find files in a repo by path pattern. Returns matching paths and sizes, no content; when there are too many to list, it " +
+      "counts them by folder instead. Use it to see what a repo or folder holds, or to check that a file exists before reading or " +
+      "creating it.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        repo: REPO_PROP,
+        pattern: {
+          type: "string",
+          description:
+            'Glob over repo paths. "*" matches within one folder, "**" across folders, and {a,b} either one: "**", ' +
+            '"companies/*.md", "**/*palantir*", "{prep,interviews}/**".',
+        },
+      },
+      required: ["repo", "pattern"],
+      additionalProperties: false,
+    },
+    annotations: { title: "Find files", readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+  },
+  {
+    name: "grep",
+    title: "Search file text",
+    description:
+      "Search the text of every file in a repo with a regular expression (ripgrep syntax: no lookaround or backreferences), " +
+      'case-insensitive unless case_sensitive is set. Search several terms at once with alternation, e.g. "palantir|onsite|recruiter". ' +
+      'Three outputs: "lines" (default) gives matching lines with line numbers and the lines around them, grouped by file, ' +
+      'most-matched files first ("12:" marks a matching line, "11-" a line around it); "files" gives each matching file with its ' +
+      'count of matching lines, which also answers "how many"; "folders" gives the same counts per folder, the quickest way to see ' +
+      "where a topic lives in a big repo. The first line always gives the totals and says when the result shows only part of them: " +
+      "then lines output shows the first passages of each file and lists the files it left out, and a long line is shortened to the " +
+      "part around the match. Read whole files with read, and copy old_string for commit_edits from read output, not from these " +
+      "numbered lines.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        repo: REPO_PROP,
+        pattern: { type: "string", description: "Regular expression." },
+        path: {
+          type: "string",
+          description:
+            'Limit the search to a folder ("companies/"), a file ("pipeline.md"), or a glob ("**/*.md", ' +
+            '"briefings/2026-11-19*.md", "{decisions,work}/**"). Default: the whole repo.',
+        },
+        exclude: {
+          anyOf: [{ type: "string" }, { type: "array", items: { type: "string" } }],
+          description: 'A folder or glob to skip, or a list of them, e.g. "research/".',
+        },
+        context: { type: "integer", minimum: 0, maximum: 20, description: "Lines shown before and after each match. Default 3." },
+        output: { type: "string", enum: ["lines", "files", "folders"], description: 'Default "lines".' },
+        word: { type: "boolean", description: "Match whole words only. Default false." },
+        case_sensitive: { type: "boolean", description: "Default false; set it for tickers and acronyms such as META." },
+      },
+      required: ["repo", "pattern"],
+      additionalProperties: false,
+    },
+    annotations: { title: "Search file text", readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+  },
+  {
+    name: "read",
+    title: "Read files",
+    description:
+      "Read files from a repo exactly as stored: whole files, several in one call, a window of lines from one file, or one section " +
+      "by its heading. Each file comes with its blob SHA, which commit_edits needs to overwrite or delete it. A long file read from " +
+      "its first line also comes with a heading outline and line ranges. When a result is full, it says where to continue.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        repo: REPO_PROP,
+        paths: {
+          type: "array",
+          minItems: 1,
+          maxItems: 20,
+          items: { type: "string" },
+          description:
+            'Repo paths, e.g. ["INDEX.md", "companies/palantir.md"]. A path that does not exist reports its own error and the ' +
+            "others still return.",
+        },
+        offset: { type: "integer", minimum: 1, description: "First line to return, 1-based. Only with a single path." },
+        limit: { type: "integer", minimum: 1, description: "Number of lines to return from offset. Only with a single path. Default: to the end of the file." },
+        section: {
+          type: "string",
+          description:
+            'A heading or the start of one, e.g. "Lean", "SHEIN to production — who builds what", or "BABA > Lean" when the ' +
+            "text is not unique; the start must match exactly one heading, and the error names every heading it matched. Returns " +
+            "that section with its subsections. Only with a single path, instead of offset and limit.",
+        },
+      },
+      required: ["repo", "paths"],
+      additionalProperties: false,
+    },
+    annotations: { title: "Read files", readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+  },
   {
     name: "overview",
     title: "Repository overview",
@@ -216,8 +314,8 @@ export const TOOLS = [
     title: "Commit history",
     description:
       "List recent commits, newest first, with who made each one and when. Pass a path to get only the commits that touched " +
-      "that file. Read-only. A commit made through this connector names the person who made the edit, and any other its GitHub " +
-      "account or git author name, so this answers who changed what. Use show_commit with a sha from here to see the actual diff.",
+      "that file. Read-only. A commit made through this connector names the person who made the edit, and any other its " +
+      "account name or git author name, so this answers who changed what. Use show_commit with a sha from here to see the actual diff.",
     inputSchema: {
       type: "object",
       properties: {
@@ -255,11 +353,12 @@ export const TOOLS = [
     name: "commit_edits",
     title: "Commit markdown edits",
     description:
-      "Apply an ordered list of markdown edits and push them as EXACTLY ONE commit. This is the only tool that edits markdown. " +
-      "Either every operation succeeds and one commit is created, or nothing is sent to GitHub at all — this server holds no staging area, " +
+      "Apply an ordered list of markdown edits and save them as EXACTLY ONE commit. This is the only tool that edits markdown. " +
+      "Either every operation succeeds and one commit is created, or nothing is saved at all — this server holds no staging area, " +
       "and a file is unchanged until this call returns a commit SHA. Batch as much as you can into a single call: several files and " +
       "several operations per file land in one commit. Operations apply in array order against one working copy per path, so a later " +
-      "operation sees the result of an earlier one. Every path must end in .md.",
+      "operation sees the result of an earlier one. Every path must end in .md. When you add, move or remove a file, update the index " +
+      "file that lists that folder's files (usually its index.md or INDEX.md) in the same call. Copy old_string from a read of the file.",
     inputSchema: {
       type: "object",
       properties: {
@@ -281,10 +380,10 @@ export const TOOLS = [
     title: "Create a repository",
     description:
       "Create a new repository under the account this connection's token belongs to, and seed it with its own INDEX.md carrying " +
-      "the overview you give. The result names the repository GitHub actually created. " +
+      "the overview you give. The result names the repository that was actually created. " +
       "Every repository is self-describing: there is no global registry file, so the overview belongs in the new repo's own index. " +
       "The repository is reachable immediately — pass repo:\"<name>\" to the other tools, with no reconfiguration. " +
-      "This makes two separate changes on GitHub (the repository, then its first commit) and reports them separately, because they " +
+      "This makes two separate changes (the repository, then its first commit) and reports them separately, because they " +
       "cannot be one transaction.",
     inputSchema: {
       type: "object",
@@ -296,7 +395,7 @@ export const TOOLS = [
             "What this repository is for, in markdown. Becomes the body of its INDEX.md under an H1 of the repo name, so write it " +
             "as the document a reader lands on first — what lives here and where to go next — not as a one-line summary.",
         },
-        description: { type: "string", description: "GitHub's own repo description field, shown on the repo page. Defaults to the overview's first line. Capped at 350 characters." },
+        description: { type: "string", description: "The repo's one-line description. Defaults to the overview's first line. Capped at 350 characters." },
         private: { type: "boolean", description: "Default true. Pass false only for a repository that should be world-readable." },
       },
       required: ["name", "overview"],
@@ -421,6 +520,10 @@ async function callTool(user: User, name: string, args: Record<string, unknown>)
   if (name === "create_repo") return createRepoTool(user, args);
 
   const ctx = await resolveRepo(user, args.repo);
+
+  if (name === "glob" || name === "grep" || name === "read") {
+    return toolError(`${name} is not built yet on this server; overview, list_md and read_md still work.` + ledger(user.id));
+  }
 
   if (name === "overview") {
     const max = typeof args.max_files === "number" ? Math.min(2000, Math.max(1, Math.floor(args.max_files))) : 1000;
@@ -686,11 +789,11 @@ async function createRepoTool(user: User, args: Record<string, unknown>) {
 // the repos are for and never names GitHub: the model should know them as notes.
 const HANDSHAKE =
   "The repos below are the user's own notes, kept so any conversation can pick up where the last left off.\n\n" +
-  "When the conversation touches a repo's subject, call pull on it before answering, without asking. " +
-  "If unsure whether it does, pull anyway.\n\n" +
+  "When the conversation touches a repo's subject, before answering and without asking, read its INDEX.md and search it " +
+  "with grep in the same round, then read what they point to. If unsure whether it does, search anyway.\n\n" +
   "When something worth keeping comes up, offer to save it. Save nothing until the user agrees or asks you to; " +
   "then put every change they agreed to in one commit_edits call per repo.\n\n" +
-  "If pull or commit_edits fails, tell the user and don't act as if it worked.\n\n" +
+  "If grep, glob, read or commit_edits fails, tell the user and don't act as if it worked.\n\n" +
   "Repos:\n";
 const ROSTER_WAIT_MS = 2000;
 
