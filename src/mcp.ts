@@ -14,6 +14,7 @@ import {
   createRepo,
   history,
   listMd,
+  listRepos,
   outlinesFor,
   overview,
   readMany,
@@ -322,20 +323,6 @@ export const TOOLS = [
     annotations: { title: "Instructions for using a repository", readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
   },
 ];
-
-const INSTRUCTIONS =
-  "Markdown editing for GitHub repositories. Start work in a repository by calling overview(repo) — it returns that repository's " +
-  "own INDEX.md router plus every file path, which is what tells you where anything is. Then read with read_md and list_md; change " +
-  "markdown with commit_edits, which always produces exactly one commit; make a new repository with create_repo, and get the " +
-  "instruction block for an agent that will work in one with agent_instructions. " +
-  "There is no staging area and nothing is ever " +
-  "queued: an edit exists only once commit_edits returns a commit SHA. Prefer one commit_edits call carrying every change you intend, " +
-  "rather than one call per file, and prefer read_md({paths:[...]}) over one call per file. " +
-  "For surgical changes use str_replace (exact text) or edit_section (addressed by heading) rather than rewriting a whole file. " +
-  "expect_sha is required wherever an operation destroys a whole file — delete, and write with mode=overwrite. " +
-  "Every tool except create_repo REQUIRES a repo argument and there is no default repository, so name the one you were asked to " +
-  "work in. Each repository documents itself in its own root INDEX.md — there is no cross-repository index — so when you create or " +
-  "restructure one, that file is what you keep current.";
 
 /* ---------------- helpers ---------------- */
 
@@ -693,12 +680,39 @@ async function createRepoTool(user: User, args: Record<string, unknown>) {
   return text(out + ledger(user.id));
 }
 
-/** The default repository's own index, delivered in the handshake. This is the whole of the
-    cold-start fix: it lands before the model's first tool call, so orientation costs zero round
-    trips instead of a list_md plus a read_md.
+/* ---------------- handshake ---------------- */
 
-    Best-effort by construction. A slow or rate-limited GitHub must never fail `initialize` —
-    that would brick the connector entirely rather than merely leaving it uninformed. */
+// Read by the model before its first tool call, in claude.ai and Claude Code alike. It says what
+// the repos are for and never names GitHub: the model should know them as notes.
+const HANDSHAKE =
+  "The repos below are the user's own notes, kept so any conversation can pick up where the last left off.\n\n" +
+  "When the conversation touches a repo's subject, call pull on it before answering, without asking. " +
+  "If unsure whether it does, pull anyway.\n\n" +
+  "When something worth keeping comes up, offer to save it. Save nothing until the user agrees or asks you to; " +
+  "then put every change they agreed to in one commit_edits call per repo.\n\n" +
+  "If pull or commit_edits fails, tell the user and don't act as if it worked.\n\n" +
+  "Repos:\n";
+const ROSTER_WAIT_MS = 2000;
+
+/** The handshake with this person's roster: their repos tagged as context, by bare name with
+    their description, or by owner/name when another visible repo shares the bare name.
+    Best-effort by construction: a slow or failing GitHub must never fail or stall `initialize`,
+    so an empty roster, a failure before any tagged repo is listed, or no listing within
+    ROSTER_WAIT_MS all send it out saying none could be listed. */
+async function handshakeFor(user: User): Promise<string> {
+  const ctx = { id: user.id, pat: user.pat, repo: "" };
+  const listed = await Promise.race([
+    listRepos(ctx).catch(() => []),
+    new Promise<[]>((done) => setTimeout(() => done([]), ROSTER_WAIT_MS).unref()),
+  ]);
+  // A bare name another visible repo shares is one findRepo refuses as ambiguous, so it is listed in full.
+  const shared = (name: string) => listed.filter((o) => o.name.toLowerCase() === name.toLowerCase()).length > 1;
+  const roster = listed
+    .filter((r) => r.context)
+    .map((r) => `- ${shared(r.name) ? r.full : r.name}${r.description ? `: ${r.description}` : ""}`);
+  return HANDSHAKE + (roster.length ? roster.join("\n") : "None could be listed right now; ask the user which repo they mean.");
+}
+
 /* ---------------- JSON-RPC ---------------- */
 
 const rpcError = (id: unknown, code: number, message: string) => ({ jsonrpc: "2.0", id, error: { code, message } });
@@ -728,9 +742,7 @@ export async function handleMessage(user: User, msg: any): Promise<object | null
       protocolVersion: version,
       capabilities: { tools: { listChanged: false } },
       serverInfo: { name: "md-github", version: "3.0.0" },
-      // Static, and deliberately so: nothing here can name a repository, because a connection is
-      // not bound to one. overview(repo) is what delivers a repository's own router, when asked.
-      instructions: INSTRUCTIONS,
+      instructions: await handshakeFor(user),
     });
   }
 

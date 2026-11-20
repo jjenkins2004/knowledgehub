@@ -25,6 +25,13 @@ await gh.ready;
 const ALICE_MD = "# Guide\n\nintro\n\n## Install\n\nstep one\n\n## Usage\n\nrun it\n";
 gh.seed("alice/notes", { files: { "guide.md": ALICE_MD, "docs/old.md": "# Old\n\nbye\n", "README.txt": "not markdown\n" } });
 gh.seed("bob/wiki", { files: { "index.md": "# Bob\n\nhi\n" } });
+// Only a repo carrying the remote-context topic belongs on the handshake roster.
+Object.assign(gh.state.repos.get("alice/notes"), { topics: ["remote-context"], description: "Alice's notes" });
+gh.seed("alice/code", { files: { "main.py": "print(1)\n" } });
+// alice also collaborates on carol/journal, so the bare name "journal" is ambiguous for her.
+for (const r of ["alice/journal", "carol/journal"]) gh.seed(r, { files: { "a.md": "# A\n" } });
+gh.state.repos.get("alice/journal").topics = ["remote-context"];
+gh.state.collaborators.set("carol/journal", new Set(["alice"]));
 
 /* ---------------- OAuth walk ---------------- */
 
@@ -107,22 +114,42 @@ const A = alice.tok.access_token, BK = bob.tok.access_token;
 repoOf.set(A, "notes");
 repoOf.set(BK, "wiki");
 
-const init = await rpc(A, "initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "smoke", version: "0" } });
+const initialize = (tok) => rpc(tok, "initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "smoke", version: "0" } });
+const init = await initialize(A);
 ok("initialize echoes a known protocol version", init.body.result.protocolVersion === "2025-06-18");
 const oldInit = await rpc(A, "initialize", { protocolVersion: "1.0.0", capabilities: {}, clientInfo: { name: "s", version: "0" } });
 ok("unknown protocol version negotiates rather than erroring", !oldInit.body.error && !!oldInit.body.result.protocolVersion);
 ok("declares only the tools capability",
   init.body.result.capabilities.tools && init.body.result.capabilities.tools.listChanged !== true &&
   !init.body.result.capabilities.resources && !init.body.result.capabilities.prompts);
-ok("instructions are present and list no repositories",
-  init.body.result.instructions?.length > 0 && !/\bREPOS\b/.test(init.body.result.instructions),
-  init.body.result.instructions?.slice(-300));
-// Nothing in the handshake can name a repository, because a connection is not bound to one.
-ok("the handshake ships no repository index and no repository names",
-  !/this repository's own index/.test(init.body.result.instructions) && !/silky|notes|wiki/.test(init.body.result.instructions),
-  init.body.result.instructions?.slice(-200));
-ok("the handshake points at overview as the way in",
-  /overview\(repo\)/.test(init.body.result.instructions), init.body.result.instructions?.slice(0, 200));
+const hs = init.body.result.instructions ?? "";
+ok("the handshake lists a tagged repo with its description", /^- notes: Alice's notes$/m.test(hs), hs.slice(-300));
+ok("an untagged repo stays off the roster", !/^- code\b/m.test(hs), hs.slice(-300));
+ok("a tagged repo whose bare name another visible repo shares is listed in full",
+  /^- alice\/journal$/m.test(hs) && !/^- journal$/m.test(hs), hs.slice(-300));
+ok("the handshake never names GitHub", !/github/i.test(hs), hs);
+ok("the handshake names pull as the way in", /call pull on it/.test(hs), hs.slice(0, 300));
+{
+  const bobHs = (await initialize(BK)).body.result.instructions ?? "";
+  ok("someone with no tagged repo is told none could be listed",
+    /None could be listed right now/.test(bobHs) && !/^- /m.test(bobHs), bobHs.slice(-200));
+
+  // frank gets a tagged repo, so a missing roster line proves the error dropped it.
+  const F0 = (await tokenFor("secret-frank")).tok.access_token;
+  gh.seed("frank/journal", { files: { "a.md": "# A\n" } });
+  gh.state.repos.get("frank/journal").topics = ["remote-context"];
+  const noRoster = (r) => !r.body.error && /None could be listed right now/.test(r.body.result?.instructions ?? "") &&
+    !/^- journal/m.test(r.body.result?.instructions ?? "");
+  gh.fault("401");
+  const failed = await initialize(F0);
+  ok("a GitHub error still completes the handshake, without a roster", noRoster(failed), JSON.stringify(failed.body).slice(0, 300));
+  gh.fault("slow", { ms: 4000 });
+  const t0 = Date.now();
+  const stalled = await initialize(F0);
+  ok("a stalled GitHub does not stall the handshake", noRoster(stalled) && Date.now() - t0 < 3500, `${Date.now() - t0}ms`);
+  // Later tests rely on frank owning nothing.
+  gh.state.repos.delete("frank/journal");
+}
 ok("no Mcp-Session-Id is ever minted", !init.headers.get("mcp-session-id"));
 
 const notif = await fetch(`${B}/mcp`, {

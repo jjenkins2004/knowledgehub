@@ -310,6 +310,11 @@ export function startFakeGitHub({ port = 8899, host = "127.0.0.1" } = {}) {
       takeFault("401");
       return json(res, 401, { message: "Bad credentials" });
     }
+    // Answers the next request only after `ms`, the way a stalled GitHub does.
+    if (faults.has("slow")) {
+      const f = takeFault("slow");
+      await new Promise((done) => setTimeout(done, f.ms ?? 5000));
+    }
 
     // ---- account-level routes, before the /repos/:o/:r guard below ----
 
@@ -331,6 +336,7 @@ export function startFakeGitHub({ port = 8899, host = "127.0.0.1" } = {}) {
         full_name: r.full_name,
         private: !!r.private,
         description: r.description ?? "",
+        topics: r.topics ?? [],
         default_branch: r.defaultBranch,
         owner: { login: r.owner },
       }));

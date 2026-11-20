@@ -54,15 +54,20 @@ to land in the wrong project while every message still reads like success. A wro
 also the one mistake here that `expect_sha` cannot catch, because the blob it guards is in a
 repository nobody is looking at.
 
-**Nothing lists the repositories a connection can reach** — not on results, not in the handshake.
-Every tool names its repository explicitly, so a roster is never needed to make a call, and for a
-broadly-scoped PAT it would put a screenful of irrelevant names on every single result. The visible
-set is read from GitHub only to resolve a bare name, and it is never printed.
+**The handshake lists only context repositories**: the ones carrying the `remote-context` GitHub
+topic among the 300 most recently pushed, so the model knows which notes exist before its first
+call. A repository opts in by being
+tagged (`gh repo edit owner/name --add-topic remote-context`), so there is no list to configure.
+`handshakeFor` in `src/mcp.ts` builds the roster per person at connect time; its docstring says
+what goes out when GitHub is slow or failing. Nothing else lists repositories. Every other visible
+repository is used only to resolve a bare name, because a roster of everything a broadly-scoped
+PAT can see would be a screenful of code repos.
 
 That resolution reads `GET /user/repos`, not `GET /users/:owner/repos` — the latter returns only
 *public* repositories even for your own account, so a private notes repo would not resolve by name
-at all. It is cached for five minutes, and a miss refetches once before failing, so a repository
-created moments ago somewhere else still resolves.
+at all. It is cached for five minutes, so a newly tagged repository can take that long to reach
+the handshake; a listing GitHub failed is not cached, and a miss refetches once before failing,
+so a repository created moments ago somewhere else still resolves.
 
 ### Nothing narrows a connection except its PAT
 
@@ -265,7 +270,7 @@ Both people add the same URL; the secret each types binds their session to their
 npm install && npm run build
 npm run test:unit       # 98 assertions: scanner, edit ops, byte fidelity — no network
 
-# integration: 274 assertions against a stateful fake GitHub
+# integration: 279 assertions against a stateful fake GitHub
 USER1_NAME=alice USER1_SECRET=secret-alice USER1_PAT=pat-alice \
 USER2_NAME=bob   USER2_SECRET=secret-bob   USER2_PAT=pat-bob \
 USER3_NAME=frank USER3_SECRET=secret-frank USER3_PAT=pat-frank \

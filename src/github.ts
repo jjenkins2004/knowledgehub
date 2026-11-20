@@ -509,10 +509,11 @@ export async function showCommit(ctx: Ctx, sha: string) {
 type Cached<T> = { at: number; value: T };
 const ROSTER_TTL = 5 * 60_000;
 const INDEX_TTL = 2 * 60_000;
-/** Only ever used to resolve a bare name to "owner/name". This list is never shown to anyone:
-    a roster on every result would be a screenful of irrelevant names for any broadly-scoped PAT,
-    and every tool names its repository explicitly anyway. */
-export type RepoBrief = { name: string; full: string };
+/** One repo a PAT can see, as listRepos returns it. `context` marks the ones tagged with
+    CONTEXT_TOPIC, the only ones the handshake lists. */
+export type RepoBrief = { name: string; full: string; description: string; context: boolean };
+/** A repo opts into the handshake roster by carrying this GitHub topic. */
+const CONTEXT_TOPIC = "remote-context";
 const rosters = new Map<string, Cached<RepoBrief[]>>();
 const indexes = new Map<string, Cached<{ path: string; text: string } | null>>();
 const ownerTypes = new Map<string, "User" | "Organization">();
@@ -536,11 +537,13 @@ export function sweepCaches(now = Date.now()): void {
   for (const [k, v] of indexes) if (now - v.at > INDEX_TTL) indexes.delete(k);
 }
 
-/** Every repo this PAT can see, for name resolution only. */
+/** Every repo this PAT can see. A listing GitHub failed partway is returned but not cached, so
+    one bad response does not empty the handshake roster for the whole TTL. */
 export async function listRepos(ctx: Ctx): Promise<RepoBrief[]> {
   const hit = rosters.get(ctx.id);
   if (hit && Date.now() - hit.at < ROSTER_TTL) return hit.value;
   const out: RepoBrief[] = [];
+  let failed = false;
   // /user/repos, NOT /users/:owner/repos: the latter returns only PUBLIC repositories even for
   // your own account, so a private notes repo would be missing from its own roster. This one is
   // scoped to the token and covers owned, collaborator and organization access in one call —
@@ -549,14 +552,22 @@ export async function listRepos(ctx: Ctx): Promise<RepoBrief[]> {
   // otherwise spend 4 sequential round trips before the first result is rendered.
   for (let page = 1; page <= 3; page++) {
     const r = await gh(ctx, `/user/repos?per_page=100&sort=pushed&page=${page}`);
-    if (r.status !== 200 || !Array.isArray(r.body)) break;
+    if (r.status !== 200 || !Array.isArray(r.body)) {
+      failed = true;
+      break;
+    }
     for (const x of r.body) {
       if (typeof x?.full_name !== "string") continue;
-      out.push({ name: String(x.name), full: x.full_name });
+      out.push({
+        name: String(x.name),
+        full: x.full_name,
+        description: typeof x.description === "string" ? x.description : "",
+        context: Array.isArray(x.topics) && x.topics.includes(CONTEXT_TOPIC),
+      });
     }
     if (r.body.length < 100) break;
   }
-  rosters.set(ctx.id, { at: Date.now(), value: out });
+  if (!failed) rosters.set(ctx.id, { at: Date.now(), value: out });
   return out;
 }
 
