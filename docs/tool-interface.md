@@ -1,7 +1,7 @@
 # Tool interface
 
-Status: `commit_edits` is built as this file gives it, and `glob`, `grep` and `read` answer "not
-built yet". `history`, `show_commit` and `create_repo` run their old code, and the changes this
+Status: `commit_edits` and `read` are built as this file gives them, and `glob` and `grep` answer
+"not built yet". `history`, `show_commit` and `create_repo` run their old code, and the changes this
 file gives for them are still to build. The definitions models see (names, arguments,
 descriptions) are in `TOOLS` in `src/mcp.ts`. This file specifies what every result looks like
 and how it is cut, which the descriptions only summarize. Examples below are shortened.
@@ -30,7 +30,8 @@ and `show_commit` still cuts at 100,000.
 the fix is in GitHub's settings, such as a token missing a permission. GitHub's own messages never
 reach the model bare.
 
-No result carries a footer.
+No result carries a footer. `glob`, `grep` and `read` see the branch as it stands when they are
+called.
 
 ## glob
 
@@ -97,19 +98,23 @@ an error that quotes ripgrep's message.
 
 ## read
 
-The exact stored text, with no line numbers. Headers:
+The stored text with no line numbers, as `old_string` is matched against it: CRLF line endings
+read as plain newlines and a leading byte-order mark is dropped. The result opens with
+`recruiting: 2 files`, then each file under its header:
 
     === companies/palantir.md · 88 lines · 4,210 bytes · blob <40 hex> ===
     === pipeline.md · lines 200-240 of 363 · blob <40 hex> ===
     === briefings/2026-11-19-close-deep-dive.md · section "BABA > Lean", lines 368-376 of 991 · blob <40 hex> ===
 
 The heading outline (`outline: ## Stages (5-10) · ## To do (11-79) · ...`) comes only with a
-read from line 1 of a file over 60 lines, not with later windows or section reads.
+read from line 1 of a file over 60 lines, not with later windows or section reads. An outline
+takes at most a quarter of what is left of the budget; a longer one stops between two headings
+and ends `· …`.
 
 `section` names a markdown heading: a `#` line, or a line underlined with `===` or `---`, never
 one inside a code block. It matches the heading's text with runs of spaces counted as one, and
-case ignored when nothing matches exactly; then a path such as `BABA > Lean` when the text repeats under
-different parents, or `Notes#2` for the second of two; then the start of exactly one heading. A
+case ignored when nothing matches exactly; then a path such as `BABA > Lean` when the text
+repeats under different parents, or `Notes#2` for the second of two; then the start of exactly one heading. A
 start that matches several is an error that lists them:
 
     "SHEIN to production" matches 4 headings in decisions/settled/shein.md; pass more of the one you want:
@@ -123,9 +128,17 @@ the budget, and ends with:
 
     --- cut at line 68 of 363: the result is full. Continue with offset 69, or read one section with section ---
 
+A single line longer than the budget is cut inside the line, never between the two halves of a
+character:
+
+    --- line 1 of 1 is cut after 59,800 of its 320,012 characters: it is longer than one result can hold. ---
+
 Files after that in the same call report `not shown, this result is full; read it on its own`
 with their line count and size. A missing path reports `does not exist; find it with glob`, a
-folder `is a folder; list it with glob`, and the other paths still return.
+folder `is a folder; list it with glob`, a file with a NUL byte in its first 8,000 bytes `not a
+text file`, and the other paths still return. An offset past the end of the file is an error that
+gives the file's length. A repo over 100 MB compressed, or 512 MB unpacked, is refused as too
+large to read.
 
 ## commit_edits
 
@@ -246,4 +259,4 @@ Still to build: the tag, and a result without links or the branch.
 ## Still open
 
 - The handshake says "read its INDEX.md", but a repo's root index may be `index.md` or
-  `README.md`, and a `read` of `INDEX.md` there fails. Settle it when `read` is built.
+  `README.md`, and a `read` of `INDEX.md` there reports `does not exist; find it with glob`.

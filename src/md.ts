@@ -402,7 +402,7 @@ function relaxedFind(doc: Doc, needle: string): { startLine: number; endLine: nu
 }
 
 /** Resolve a heading by literal text first, then by `Guide > Install` breadcrumb or a `Notes#2`
-    index. Literal-first is what makes headings like `## Issue #42` and `## A > B` addressable
+    index, then by the start of exactly one heading. Literal-first is what makes headings like `## Issue #42` and `## A > B` addressable
     at all — parsing the sigils unconditionally silently retargets a different section. */
 export function resolveHeading(scan: Scan, spec: string, path: string): number {
   const norm = (s: string) => s.replace(/\s+/g, " ").trim();
@@ -440,6 +440,19 @@ export function resolveHeading(scan: Scan, spec: string, path: string): number {
       }
       return true;
     });
+  }
+
+  // Last, the start of exactly one heading.
+  if (!cands.length) {
+    const start = norm(spec).toLowerCase();
+    const starts = all.filter((x) => norm(x.h.text).toLowerCase().startsWith(start));
+    if (starts.length === 1) return starts[0]!.i;
+    if (starts.length > 1) {
+      fail(
+        `"${spec}" matches ${starts.length} headings in ${path}; pass more of the one you want:\n` +
+          starts.map((x) => `  ${x.h.text} (line ${x.h.startLine + 1})`).join("\n")
+      );
+    }
   }
 
   if (!cands.length) {

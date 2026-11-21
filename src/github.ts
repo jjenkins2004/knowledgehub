@@ -3,7 +3,7 @@
    EXECUTE is 3 mutative requests regardless of how many files changed. */
 
 import { createHash } from "node:crypto";
-import { Doc, EditError, Scan, deltaInvariants, lineDelta, parseDoc, render, scanHeadings, sectionSpan, strReplace } from "./md.js";
+import { Doc, EditError, deltaInvariants, lineDelta, parseDoc, render, strReplace } from "./md.js";
 
 export const GITHUB_API_URL = (process.env.GITHUB_API_URL || "https://api.github.com").replace(/\/+$/, "");
 
@@ -47,13 +47,22 @@ function bail(m: string): never {
 type GhRes = { status: number; body: any; headers: Headers; text: string };
 
 /** Node's global fetch does not set User-Agent and api.github.com 403s without one. */
+const headersFor = (ctx: Ctx, accept = "application/vnd.github+json"): Record<string, string> => ({
+  Authorization: `Bearer ${ctx.pat}`,
+  Accept: accept,
+  "X-GitHub-Api-Version": "2022-11-28",
+  "User-Agent": "mcp-github-proxy",
+});
+
+function unreachable(err: unknown): never {
+  bail(
+    `Could not connect (${err instanceof Error ? err.message : String(err)}). Try again in a minute; if this was a ` +
+      `commit_edits call, check history first, since the save may have gone through.`
+  );
+}
+
 async function gh(ctx: Ctx, path: string, init: { method?: string; body?: unknown; accept?: string } = {}): Promise<GhRes> {
-  const headers: Record<string, string> = {
-    Authorization: `Bearer ${ctx.pat}`,
-    Accept: init.accept || "application/vnd.github+json",
-    "X-GitHub-Api-Version": "2022-11-28",
-    "User-Agent": "mcp-github-proxy",
-  };
+  const headers = headersFor(ctx, init.accept);
   if (init.body !== undefined) headers["Content-Type"] = "application/json";
   let res: Response;
   try {
@@ -63,10 +72,7 @@ async function gh(ctx: Ctx, path: string, init: { method?: string; body?: unknow
       body: init.body === undefined ? undefined : JSON.stringify(init.body),
     });
   } catch (err) {
-    bail(
-      `Could not connect (${err instanceof Error ? err.message : String(err)}). Try again in a minute; if this was a ` +
-        `commit_edits call, check history first, since the save may have gone through.`
-    );
+    unreachable(err);
   }
   const text = await res.text();
   let body: any = null;
@@ -96,7 +102,8 @@ function classify(ctx: Ctx, r: GhRes, what: string, read = false): never {
   if (r.status === 403 && /resource not accessible/i.test(msg)) {
     bail(`${ctx.repo} is readable but not writable by this PAT (403). "Contents: Read and write" is required.${tail}`);
   }
-  bail(`GitHub returned ${r.status} while ${what}: ${msg}.${tail}`);
+  const later = r.status >= 500 || r.status === 429 || r.headers.get("x-ratelimit-remaining") === "0";
+  bail(`Could not finish ${what} (${r.status}).${later ? " Try again in a minute." : " Tell the user."}${tail}`);
 }
 
 const isProtection = (r: GhRes) => {
@@ -231,176 +238,55 @@ async function fetchTree(ctx: Ctx, ref: string, recursive: boolean, read = false
   return { entries: (r.body.tree || []) as TreeEntry[], truncated: !!r.body.truncated };
 }
 
-export async function listMd(ctx: Ctx, prefix: string, max: number) {
-  const branch = await branchOf(ctx);
-  const { entries, truncated } = await fetchTree(ctx, branch, true, true);
-  const files = entries
-    .filter((e) => e.type === "blob" && /\.md$/i.test(e.path))
-    .filter((e) => (prefix ? e.path.startsWith(prefix.replace(/^\/+/, "")) : true))
-    .sort((a, b) => a.path.localeCompare(b.path));
-  return { branch, files: files.slice(0, max), total: files.length, truncated };
+/** The commit the default branch points at, asked with the caller's own token. null for a repo
+    with no commits. */
+export async function headOf(ctx: Ctx): Promise<string | null> {
+  const r = await readHeadRef(ctx, await branchOf(ctx));
+  if (isEmptyRepo(r)) return null;
+  if (r.status !== 200) classify(ctx, r, "reading the repo", true);
+  return String(r.body.object.sha);
 }
 
-/** Everything a session needs to orient itself in one repository, in one call: the root index
-    verbatim, and every path with its size. Deliberately not just .md — knowing an images folder
-    or a stray script exists is part of knowing the repository, and the paths are cheap.
-
-    Folder-level index files are NOT inlined. One of this repo's own folder indexes is 66 KB;
-    inlining them all would cost more than reading the files they describe. */
-export async function overview(ctx: Ctx, maxFiles: number) {
-  const branch = await branchOf(ctx);
-  const [{ entries, truncated }, idx] = await Promise.all([fetchTree(ctx, branch, true, true), repoIndex(ctx)]);
-  const blobs = entries
-    .filter((e) => e.type === "blob")
-    .sort((a, b) => a.path.localeCompare(b.path));
-  return {
-    branch,
-    index: idx,
-    files: blobs.slice(0, maxFiles).map((e) => ({ path: e.path, size: e.size ?? 0, md: /\.md$/i.test(e.path) })),
-    total: blobs.length,
-    markdown: blobs.filter((e) => /\.md$/i.test(e.path)).length,
-    bytes: blobs.reduce((n, e) => n + (e.size ?? 0), 0),
-    truncated,
-  };
-}
-
-/** One blob GET per file, so it is bounded by the caller. A file too big to be worth a fetch
-    is reported as skipped rather than silently outlined as empty. */
-export const OUTLINE_MAX_FILES = 40;
-const OUTLINE_MAX_BYTES = 400_000;
-
-export async function outlinesFor(ctx: Ctx, files: TreeEntry[]): Promise<Map<string, string[] | null>> {
-  const out = new Map<string, string[] | null>();
-  const wanted = files.filter((f) => (f.size ?? 0) <= OUTLINE_MAX_BYTES);
-  for (const f of files) if (!wanted.includes(f)) out.set(f.path, null);
-  const bodies = await pooled(wanted, async (f) => {
-    const r = await gh(ctx, `/repos/${ctx.repo}/git/blobs/${f.sha}`);
-    if (r.status !== 200 || r.body?.encoding !== "base64") return null;
-    return Buffer.from(String(r.body.content).replace(/\s/g, ""), "base64").toString("utf8");
-  });
-  wanted.forEach((f, i) => {
-    if (bodies[i] === null) return out.set(f.path, null);
-    const lines = bodies[i]!.split("\n");
-    out.set(f.path, outlineOf(lines, scanHeadings(lines)));
-  });
-  return out;
-}
-
-/** The one place a heading outline is formatted, so read_md and list_md cannot drift apart. */
-function outlineOf(lines: string[], scan: Scan): string[] {
-  return scan.headings.map((h, i) => `  L${h.level} ${h.text || "(empty)"} (lines ${h.startLine + 1}-${sectionSpan(scan.headings, i, lines.length).end})`);
-}
-
-const contentsUrl = (ctx: Ctx, path: string, branch: string) =>
-  `/repos/${ctx.repo}/contents/${path.split("/").map(encodeURIComponent).join("/")}?ref=${encodeURIComponent(branch)}`;
-
-/** Fetch alone, no windowing. Split out so a batch read can fetch every file concurrently and
-    THEN spend one shared byte budget across them — clipping each file against its own budget
-    would either waste the budget on small files or need the reads to be serial. */
-async function fetchRaw(ctx: Ctx, path: string, branch: string): Promise<{ sha: string; full: string }> {
-  const raw = await gh(ctx, contentsUrl(ctx, path, branch), { accept: "application/vnd.github.raw" });
-  if (raw.status === 404) bail(`${path} does not exist on ${branch}.`);
-  if (raw.status !== 200) classify(ctx, raw, `reading ${path}`, true);
-
-  // The raw media type carries the blob sha in the ETag. Verified live but undocumented,
-  // so validate it and fall back to the JSON media type rather than trusting it blindly.
-  let sha = (raw.headers.get("etag") || "").replace(/^W\//, "").replace(/"/g, "").trim();
-  if (!/^[0-9a-f]{40}$/.test(sha)) {
-    console.log(`[read_md] ETag was not a blob sha for ${path}; falling back to the JSON media type`);
-    const j = await gh(ctx, contentsUrl(ctx, path, branch));
-    if (j.status !== 200) classify(ctx, j, `reading ${path}`, true);
-    if (j.body.encoding !== "base64") {
-      bail(`${path} is too large to read through the contents API (GitHub returned encoding "${j.body.encoding}").`);
-    }
-    sha = j.body.sha;
+/** The repo's files at one commit, as the gzipped tar GitHub serves, refused once it passes `max`
+    bytes. GitHub answers with a redirect to a signed download URL that needs no token, and fetch
+    follows it. */
+export async function tarballOf(ctx: Ctx, sha: string, max: number): Promise<Buffer> {
+  let res: Response;
+  try {
+    res = await fetch(`${GITHUB_API_URL}/repos/${ctx.repo}/tarball/${sha}`, { headers: headersFor(ctx) });
+  } catch (err) {
+    unreachable(err);
   }
-  return { sha, full: raw.text };
-}
-
-export type ReadWindow = ReturnType<typeof windowOf>;
-
-/** Below this, a fully-returned file's outline describes text already on screen. */
-const OUTLINE_REDUNDANT_LINES = 30;
-
-/** Pure: no network. Given a whole file, produce the returned window plus its outline. */
-export function windowOf(full: string, offsetLines: number, maxBytes: number) {
-  const lines = full.split(/\r?\n/);
-  const start = Math.max(0, offsetLines - 1);
-  // Clip on a LINE boundary. Cutting at a byte offset splits a multi-byte character and yields
-  // U+FFFD, so the returned text would no longer paste back into old_string.
-  const kept: string[] = [];
-  let used = 0;
-  let clipped = false;
-  for (let i = start; i < lines.length; i++) {
-    const cost = Buffer.byteLength(lines[i]!, "utf8") + 1;
-    if (used + cost > maxBytes && kept.length) {
-      clipped = true;
-      break;
-    }
-    kept.push(lines[i]!);
-    used += cost;
+  if (res.status !== 200) {
+    const text = await res.text();
+    classify(ctx, { status: res.status, body: null, headers: res.headers, text }, "downloading the repo's files", true);
   }
-  const srcLines = full.split("\n");
-  const scan = scanHeadings(srcLines);
-  // An outline is a map of a file you have not read. When the whole of a short file comes back in
-  // the same response, it is a map of the thing sitting directly below it — so it is suppressed.
-  // The line ranges only start earning their place once the file is long enough to page through.
-  const outline = !clipped && start === 0 && lines.length <= OUTLINE_REDUNDANT_LINES ? [] : outlineOf(srcLines, scan);
-  return {
-    content: kept.join("\n"),
-    bytes: used,
-    totalLines: lines.length,
-    startLine: start + 1,
-    nextLine: start + kept.length + 1,
-    clipped,
-    outline,
-    unclosedFence: scan.unclosedFenceLine,
-  };
+  const reader = res.body!.getReader();
+  const parts: Uint8Array[] = [];
+  let size = 0;
+  for (let part = await reader.read(); !part.done; part = await reader.read()) {
+    size += part.value.length;
+    if (size > max) {
+      await reader.cancel();
+      bail(`${ctx.repo} is over ${Math.round(max / 1048576)} MB compressed, too large to read here.`);
+    }
+    parts.push(part.value);
+  }
+  return Buffer.concat(parts);
 }
 
-export async function readMd(ctx: Ctx, path: string, offsetLines: number, maxBytes: number) {
-  const branch = await branchOf(ctx);
-  const { sha, full } = await fetchRaw(ctx, path, branch);
-  return { branch, sha, ...windowOf(full, offsetLines, maxBytes) };
+/** The repo's regular files at one commit, with their blob shas, as its git tree lists them. */
+export async function blobsOf(ctx: Ctx, sha: string): Promise<TreeEntry[]> {
+  const { entries, truncated } = await fetchTree(ctx, sha, true, true);
+  if (truncated) bail(`${ctx.repo} has too many files to list at once, too many to read here.`);
+  return entries.filter((e) => e.type === "blob" && e.mode !== "120000");
 }
 
-/** Batch read. Deliberately NOT all-or-nothing: a missing path among five reports its own error
-    while the other four return. All-or-nothing is a property of commit_edits, where a partial
-    result would be a corrupt repository; here it would only cost a round trip.
-    The byte budget is shared and spent in the caller's path order, so what got cut is
-    predictable rather than a race between concurrent fetches. */
-export type BatchRead = { path: string } & ({ ok: true; sha: string; win: ReadWindow } | { ok: false; error: string; skipped?: boolean });
-
-export async function readMany(ctx: Ctx, paths: string[], maxBytes: number): Promise<{ branch: string; results: BatchRead[] }> {
-  const branch = await branchOf(ctx);
-  const fetched = await pooled(paths, (p) =>
-    fetchRaw(ctx, p, branch).then(
-      (r) => ({ path: p, ...r, error: "" }),
-      (err) => ({ path: p, sha: "", full: "", error: err instanceof Error ? err.message : String(err) })
-    )
-  );
-
-  let budget = maxBytes;
-  const results: BatchRead[] = fetched.map((f) => {
-    if (f.error) return { path: f.path, ok: false as const, error: f.error };
-    if (budget <= 0) return { path: f.path, ok: false as const, error: "not read — the shared max_bytes budget was already spent", skipped: true };
-    const win = windowOf(f.full, 1, budget);
-    budget -= win.bytes;
-    return { path: f.path, ok: true as const, sha: f.sha, win };
-  });
-  return { branch, results };
-}
-
-/** Bounded concurrency, order-preserving. GitHub's secondary rate limiter punishes a burst of
-    100 parallel requests from one token far harder than it punishes 8 at a time. */
-async function pooled<T, R>(items: T[], fn: (item: T, i: number) => Promise<R>, limit = 8): Promise<R[]> {
-  const out = new Array<R>(items.length);
-  let next = 0;
-  const worker = async () => {
-    for (let i = next++; i < items.length; i = next++) out[i] = await fn(items[i]!, i);
-  };
-  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
-  return out;
+/** One file's bytes as stored. */
+export async function blobOf(ctx: Ctx, sha: string): Promise<Buffer> {
+  const r = await gh(ctx, `/repos/${ctx.repo}/git/blobs/${sha}`);
+  if (r.status !== 200) classify(ctx, r, "downloading the repo's files", true);
+  return Buffer.from(String(r.body.content), "base64");
 }
 
 /* ---------------- authorship ---------------- */
@@ -511,27 +397,17 @@ export async function showCommit(ctx: Ctx, sha: string) {
 
 /* ---------------- repos ---------------- */
 
-/** The visible-repo list and the index are both cached. Neither is ever a source of a blob sha,
-    so a stale one cannot cause a wrong write — that is what makes caching them safe when caching
-    the tree deliberately is not. */
+/** The visible-repo list is cached. It is never a source of a blob sha, so a stale one cannot
+    cause a wrong write. */
 type Cached<T> = { at: number; value: T };
 const ROSTER_TTL = 5 * 60_000;
-const INDEX_TTL = 2 * 60_000;
 /** One repo a PAT can see, as listRepos returns it. `context` marks the ones tagged with
     CONTEXT_TOPIC, the only ones the handshake lists. */
 export type RepoBrief = { name: string; full: string; description: string; context: boolean };
 /** A repo opts into the handshake roster by carrying this GitHub topic. */
 const CONTEXT_TOPIC = "remote-context";
 const rosters = new Map<string, Cached<RepoBrief[]>>();
-const indexes = new Map<string, Cached<{ path: string; text: string } | null>>();
 const ownerTypes = new Map<string, "User" | "Organization">();
-
-/** Any commit through this server invalidates that repo's cached index, so a router the model
-    just edited is not read back stale on the very next result. Same read-your-own-writes
-    concern readHeadRef solves for refs. */
-function forgetIndex(repo: string): void {
-  for (const k of [...indexes.keys()]) if (k.startsWith(repo + "@")) indexes.delete(k);
-}
 
 /** Creating a repo makes the roster wrong immediately, and the roster is printed next to the
     very result that announces the new repo. Five minutes of not listing it would read as
@@ -542,7 +418,6 @@ function forgetRoster(id: string): void {
 
 export function sweepCaches(now = Date.now()): void {
   for (const [k, v] of rosters) if (now - v.at > ROSTER_TTL) rosters.delete(k);
-  for (const [k, v] of indexes) if (now - v.at > INDEX_TTL) indexes.delete(k);
 }
 
 /** Every repo this PAT can see. A listing GitHub failed partway is returned but not cached, so
@@ -577,32 +452,6 @@ export async function listRepos(ctx: Ctx): Promise<RepoBrief[]> {
   }
   if (!failed) rosters.set(ctx.id, { at: Date.now(), value: out });
   return out;
-}
-
-/** A repo's root index: the first of INDEX.md, index.md, README.md that exists at the root.
-    Case matters to git, so all three are looked for by exact name rather than lowercased. */
-const INDEX_NAMES = ["INDEX.md", "index.md", "README.md"];
-
-export async function repoIndex(ctx: Ctx): Promise<{ path: string; text: string } | null> {
-  const branch = await branchOf(ctx);
-  const key = `${ctx.repo}@${branch}`;
-  const hit = indexes.get(key);
-  if (hit && Date.now() - hit.at < INDEX_TTL) return hit.value;
-
-  let value: { path: string; text: string } | null = null;
-  try {
-    // One non-recursive tree read finds all three candidates at once; three speculative
-    // content GETs would cost two 404s in the common case.
-    const { entries } = await fetchTree(ctx, branch, false, true);
-    const root = new Set(entries.filter((e) => e.type === "blob").map((e) => e.path));
-    const name = INDEX_NAMES.find((n) => root.has(n));
-    if (name) value = { path: name, text: (await fetchRaw(ctx, name, branch)).full };
-  } catch {
-    // An unreadable index is not a failed tool call. The caller renders the result without it.
-    value = null;
-  }
-  indexes.set(key, { at: Date.now(), value });
-  return value;
 }
 
 export const REPO_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
@@ -908,7 +757,6 @@ const refKey = (ctx: Ctx, branch: string) => `${ctx.repo}@${branch}`;
 
 function rememberCommit(ctx: Ctx, branch: string, sha: string) {
   lastCommit.set(refKey(ctx, branch), { sha, at: Date.now() });
-  forgetIndex(ctx.repo);
 }
 
 async function readHeadRef(ctx: Ctx, branch: string): Promise<GhRes> {

@@ -167,8 +167,8 @@ const names = list.map((t) => t.name).sort();
 const TOOLS_BY_NAME = Object.fromEntries(list.map((t) => [t.name, t]));
 ok("EXACTLY the intended tools are exposed, no GitHub passthrough",
   JSON.stringify(names) === JSON.stringify(["commit_edits", "create_repo", "glob", "grep", "history", "read", "show_commit"]), JSON.stringify(names));
-for (const t of ["glob", "grep", "read"]) {
-  const stub = await call(A, t, { pattern: "x", paths: ["guide.md"] });
+for (const t of ["glob", "grep"]) {
+  const stub = await call(A, t, { pattern: "x" });
   ok(`${t} is declared but answers that it is not built yet`, stub.isError && /not built yet/.test(stub.text), stub.text.slice(0, 200));
 }
 ok("every tool has a title, object schema and annotations",
@@ -862,6 +862,130 @@ gh.seed("alice/notes", { files: { "h1.md": "# One\n\nalpha\n", "h2.md": "# Two\n
   const dates = [...h.text.matchAll(/^[0-9a-f]{7}\s+(\d{4}-\d{2}-\d{2})/gm)].map((m) => m[1]);
   const times = [...h.text.matchAll(/^[0-9a-f]{7}\s+\S+/gm)].length;
   ok("REGRESSION history returns commits newest-first", times >= 3 && dates.length >= 3, `rows=${times}`);
+}
+
+/* ---------------- read ---------------- */
+
+{
+  const BIG = "# Big\n\n" + Array.from({ length: 70 }, (_, i) => `## S${i}\n\nline ${i}\n`).join("\n");
+  const LONG_PATH = `${"d".repeat(120)}/long.md`;
+  gh.seed("alice/reading", {
+    files: {
+      "INDEX.md": "# reading\n\nrouter\n",
+      "guide.md": ALICE_MD,
+      "big.md": BIG,
+      "dup.md": "# Guide\n\n## Install\n\n### Notes\na\n\n## Appendix\n\n### Notes\nb\n",
+      "dated.md": "# D\n\n## SHEIN to production — who builds what (2026-09-18)\n\nbody\n\n## SHEIN to production — costs\n\nx\n\n## Other\n\ny\n",
+      "fenced.md": "# A\n\n```\n## Fake\n```\n\n## Real\nx\n",
+      "crlf.md": "# C\r\n\r\nline\r\n",
+      "img.png": Buffer.from([0x89, 0x50, 0x00, 0x01]),
+      "docs/deep/x.md": "# X\n",
+      [LONG_PATH]: "# Long\n\nfar\n",
+      "link.md": "/etc/passwd",
+    },
+    modes: { "link.md": "120000" },
+  });
+  const tarballs = () => gh.log.filter((x) => /\/tarball\//.test(x.path)).length;
+  gh.reset();
+  const r = await call(A, "read", { repo: "reading", paths: ["guide.md"] });
+  ok("read returns the file exactly, with no line numbers", !r.isError && r.text.endsWith(`===\n${ALICE_MD.trimEnd()}`) && !/^\d+[:-]/m.test(r.text), r.text);
+  ok("read's header gives lines, bytes and the blob sha",
+    r.text.includes(`=== guide.md · 11 lines · ${ALICE_MD.length} bytes · blob ${shaOf("alice/reading", "guide.md")} ===`), r.text.slice(0, 300));
+  ok("a short file read whole has no outline", !/^outline:/m.test(r.text));
+  ok("read downloads the repo once", tarballs() === 1, String(tarballs()));
+  const again = await call(A, "read", { repo: "reading", paths: ["INDEX.md"] });
+  ok("a second read of the same commit downloads nothing", !again.isError && tarballs() === 1, String(tarballs()));
+  ok("but still asks for the head with the caller's own token",
+    gh.log.filter((x) => /\/git\/ref\/heads\//.test(x.path) && x.authorization === "Bearer pat-alice").length === 2);
+  ok("read is read-only", gh.log.every((x) => x.method === "GET"));
+
+  const many = await call(A, "read", { repo: "reading", paths: ["INDEX.md", "missing.md", "docs", "img.png", "link.md"] });
+  ok("several files come back in one call", !many.isError && many.text.includes("router"), many.text);
+  ok("a missing path says how to find it", /^=== missing\.md: does not exist; find it with glob ===$/m.test(many.text), many.text);
+  ok("a folder says to list it", /^=== docs: is a folder; list it with glob ===$/m.test(many.text), many.text);
+  ok("a binary file is not shown", /^=== img\.png · 4 bytes: not a text file ===$/m.test(many.text), many.text);
+  ok("a symlink in the repo is neither followed nor served", /^=== link\.md: does not exist/m.test(many.text) && !many.text.includes("root:"), many.text);
+
+  const big = await call(A, "read", { repo: "reading", paths: ["big.md"] });
+  ok("a long file read from line 1 has an outline", /^outline: # Big \(1-\d+\) · ## S0 \(3-6\) · /m.test(big.text), big.text.slice(0, 300));
+  const win = await call(A, "read", { repo: "reading", paths: ["big.md"], offset: 10, limit: 5 });
+  ok("a window says which lines of how many", /^=== big\.md · lines 10-14 of \d+ · blob [0-9a-f]{40} ===$/m.test(win.text), win.text.slice(0, 200));
+  ok("a later window has no outline", !/^outline:/m.test(win.text));
+
+  const sec = await call(A, "read", { repo: "reading", paths: ["dup.md"], section: "Guide > Appendix > Notes" });
+  ok("a section by breadcrumb returns just that section",
+    /section "Guide > Appendix > Notes", lines 10-11 of 11/.test(sec.text) && sec.text.endsWith("### Notes\nb"), sec.text);
+  const amb = await call(A, "read", { repo: "reading", paths: ["dup.md"], section: "Notes" });
+  ok("an ambiguous section lists the candidates",
+    amb.isError && amb.text.includes("Guide > Install > Notes") && amb.text.includes("Guide > Appendix > Notes"), amb.text);
+  const pre = await call(A, "read", { repo: "reading", paths: ["dated.md"], section: "SHEIN to production — who" });
+  ok("the start of one heading is enough", !pre.isError && pre.text.includes("body") && !pre.text.includes("costs"), pre.text);
+  const pre2 = await call(A, "read", { repo: "reading", paths: ["dated.md"], section: "SHEIN to production" });
+  ok("a start that matches several headings lists them",
+    pre2.isError && /matches 2 headings in dated\.md; pass more of the one you want/.test(pre2.text) && pre2.text.includes("— costs (line 7)"), pre2.text);
+  const fake = await call(A, "read", { repo: "reading", paths: ["fenced.md"], section: "Fake" });
+  ok("a heading inside a code block is not a section", fake.isError && /No heading matched/.test(fake.text) && fake.text.includes("Real"), fake.text);
+  ok("a CRLF file reads as plain lines", (await call(A, "read", { repo: "reading", paths: ["crlf.md"] })).text.includes("===\n# C\n\nline"));
+  ok("a path over 100 characters comes through the archive", (await call(A, "read", { repo: "reading", paths: [LONG_PATH] })).text.includes("far"));
+
+  // A file past the budget stops at a line boundary and says where to pick up.
+  gh.state.externalEdit("alice/reading", "huge.md", "# Huge\n\n" + Array.from({ length: 3000 }, (_, i) => `row ${i} ${"y".repeat(40)}`).join("\n") + "\n");
+  const cut = await call(A, "read", { repo: "reading", paths: ["huge.md", "guide.md"] });
+  const at = Number(/^--- cut at line (\d+) of 3002: the result is full\. Continue with offset (\d+), or read one section with section ---$/m.exec(cut.text)?.[1]);
+  ok("a file past the budget is cut at a line, with the offset to continue from",
+    at > 0 && cut.text.includes(`Continue with offset ${at + 1},`), cut.text.slice(-300));
+  ok("a cut file's header gives the lines shown", cut.text.includes(`=== huge.md · lines 1-${at} of 3002 · blob`), cut.text.slice(0, 200));
+  ok("the files after it are listed as not shown",
+    /^=== guide\.md · 11 lines · \d+ bytes: not shown, this result is full; read it on its own ===$/m.test(cut.text), cut.text.slice(-300));
+  const next = await call(A, "read", { repo: "reading", paths: ["huge.md"], offset: at + 1 });
+  ok("continuing from that offset picks up the next line", next.text.includes(`===\nrow ${at - 2} `), next.text.slice(0, 200));
+
+  // Every call reads the commit the branch is on now, as the caller sees it.
+  gh.state.externalEdit("alice/reading", "guide.md", "# Guide\n\nchanged upstream\n");
+  const fresh = await call(A, "read", { repo: "reading", paths: ["guide.md"] });
+  ok("a commit made elsewhere is read on the next call", fresh.text.includes("changed upstream"), fresh.text);
+  const rsha = /· blob ([0-9a-f]{40}) ===/.exec(fresh.text)?.[1];
+  const stored = shaOf("alice/reading", "guide.md");
+  const saved = await call(A, "commit_edits", { repo: "reading", message: "m", edits: [{ path: "guide.md", content: "# G\n", sha: rsha }] });
+  ok("read's blob sha is the one commit_edits checks", rsha === stored && !saved.isError, saved.text);
+  ok("a save is visible to the very next read", (await call(A, "read", { repo: "reading", paths: ["guide.md"] })).text.endsWith("===\n# G"));
+  const theirs = await call(BK, "read", { repo: "alice/reading", paths: ["guide.md"] });
+  ok("a token that cannot see the repo cannot read the copy", theirs.isError && !theirs.text.includes("# G"), theirs.text.slice(0, 200));
+
+  // The budget holds for outlines, many files and lines longer than a whole result.
+  const headings = "# Many\n\n" + Array.from({ length: 1500 }, (_, i) => `## Heading number ${i} with a longer title\n\nx\n`).join("\n");
+  const oneLine = "{" + "\"k\": 1, ".repeat(40000) + "\"end\": 2}\n";
+  gh.seed("alice/budget", { files: { "many.md": headings, "one.json": oneLine, "a.md": "a".repeat(49000) + "\n", "b.md": "b\n".repeat(7350) } });
+  const many2 = await call(A, "read", { repo: "budget", paths: ["many.md"] });
+  ok("a long outline is shortened so the result stays in budget",
+    many2.text.length <= 66000 && /^outline: .* · …$/m.test(many2.text), `len=${many2.text.length}`);
+  const one = await call(A, "read", { repo: "budget", paths: ["one.json"] });
+  ok("a line longer than a whole result is cut, and says so",
+    one.text.length <= 66000 && /^--- line 1 of 1 is cut after [\d,]+ of its [\d,]+ characters: it is longer than one result can hold\. ---$/m.test(one.text),
+    `len=${one.text.length} ${one.text.slice(-200)}`);
+  const ab = await call(A, "read", { repo: "budget", paths: ["a.md", "b.md"] });
+  ok("files that fit within 10% over the budget come back whole", !/--- cut/.test(ab.text) && ab.text.length <= 66000, ab.text.slice(-200));
+
+  // git archive applies .gitattributes, so the archive is not always the stored files.
+  gh.seed("alice/attrs", { files: { "a.md": "# A\n\nx\n", "hidden.md": "# H\n" } });
+  gh.fault("archive-differs", { crlf: ["a.md"], omit: ["hidden.md"] });
+  const attrs = await call(A, "read", { repo: "attrs", paths: ["a.md", "hidden.md"] });
+  ok("a file the archive rewrote is read as stored, with its stored sha",
+    attrs.text.includes(`=== a.md · 3 lines · 7 bytes · blob ${shaOf("alice/attrs", "a.md")} ===`), attrs.text);
+  ok("a file the archive left out is still read", attrs.text.endsWith("===\n# H"), attrs.text);
+
+  gh.seed("alice/blank", { files: {} });
+  const blank = await call(A, "read", { repo: "blank", paths: ["INDEX.md"] });
+  ok("reading an empty repo says the file does not exist", !blank.isError && /does not exist; find it with glob/.test(blank.text), blank.text);
+
+  const refused = async (args) => (await call(A, "read", { repo: "reading", ...args })).isError;
+  ok("offset with several paths is refused", await refused({ paths: ["dup.md", "big.md"], offset: 2 }));
+  ok("section with offset is refused", await refused({ paths: ["dup.md"], section: "Notes#1", offset: 2 }));
+  ok("more than 20 paths is refused", await refused({ paths: Array.from({ length: 21 }, (_, i) => `f${i}.md`) }));
+  ok("an offset past the end says how long the file is",
+    /past the end of dup\.md, which has 11 lines/.test((await call(A, "read", { repo: "reading", paths: ["dup.md"], offset: 99 })).text));
+  ok("an empty section is refused", await refused({ paths: ["dup.md"], section: "" }));
+  ok("a traversal path is refused", /must not contain/.test((await call(A, "read", { repo: "reading", paths: ["../etc/passwd"] })).text));
 }
 
 /* ---------------- repo is required, on every tool ---------------- */

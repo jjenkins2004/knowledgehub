@@ -7,8 +7,8 @@ Claude authenticates with OAuth 2.1 + DCR (which the connector form requires). E
 consent secret selects their own GitHub PAT and their own account. Zero runtime dependencies, no
 database, all state in memory.
 
-This is **not** a GitHub MCP passthrough. It exposes seven tools and nothing else. Three of them,
-`glob`, `grep` and `read`, are declared but answer "not built yet".
+This is **not** a GitHub MCP passthrough. It exposes seven tools and nothing else. Two of them,
+`glob` and `grep`, are declared but answer "not built yet".
 `docs/tool-interface.md` specifies every tool's results and how they are cut, including the
 changes still to build in `history`, `show_commit` and `create_repo`.
 
@@ -18,7 +18,7 @@ changes still to build in `history`, `show_commit` and `create_repo`.
 | --- | --- |
 | `glob` | Not built yet. Finds files by path pattern. Read-only. |
 | `grep` | Not built yet. Searches file text with a regular expression. Read-only. |
-| `read` | Not built yet. Reads whole files, a line window or one section by heading. Read-only. |
+| `read` | Reads whole files, a line window or one section by heading. Read-only. |
 | `history` | Recent commits — who made each, when, and the message. Optional path filter. Read-only. |
 | `show_commit` | One commit — who made it, the message, and per-file diff. Read-only. |
 | `commit_edits` | Applies an ordered list of edits and pushes them as **one** commit. The only tool that edits markdown. |
@@ -81,6 +81,17 @@ There is deliberately **no cross-repository index file**. Each repository docume
 own root `INDEX.md`, which is the file `create_repo` seeds and the file the handshake sends the
 model to first. A registry in one repo would be a second place the truth lives, and it would go
 stale the first time someone renamed a project outside the connector.
+
+### Reading from a local copy
+
+`read` runs over a copy of the repository's files on the server's disk (`src/copy.ts`). Every
+call first asks GitHub for the branch head with the caller's own PAT, so a copy is never served
+to a token that cannot see the repository, and a commit made anywhere is seen on the next call.
+Only a new head costs a download: one tarball, unpacked under the system temp folder, plus a
+tree listing and one fetch per file that `.gitattributes` changed in the tarball. Only
+regular files are unpacked, so a symlink in a repository cannot point a read at a file elsewhere
+on the server. Blob shas in `read` headers are computed from the
+bytes, the same way git does, so they are the shas `commit_edits` checks.
 
 ### Who edited what
 
@@ -214,9 +225,9 @@ Both people add the same URL; the secret each types binds their session to their
 
 ```bash
 npm install && npm run build
-npm run test:unit       # 85 assertions: scanner, text edits, line deltas, byte fidelity — no network
+npm run test:unit       # 87 assertions: scanner, text edits, line deltas, byte fidelity — no network
 
-# integration: 238 assertions against a stateful fake GitHub
+# integration: 279 assertions against a stateful fake GitHub
 USER1_NAME=alice USER1_SECRET=secret-alice USER1_PAT=pat-alice \
 USER2_NAME=bob   USER2_SECRET=secret-bob   USER2_PAT=pat-bob \
 USER3_NAME=frank USER3_SECRET=secret-frank USER3_PAT=pat-frank \

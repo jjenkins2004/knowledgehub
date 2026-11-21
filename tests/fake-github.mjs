@@ -13,6 +13,7 @@
 // stable 40-hex values.
 import { createHash } from "node:crypto";
 import { createServer } from "node:http";
+import { gzipSync } from "node:zlib";
 
 const sha1 = (data) => createHash("sha1").update(data).digest("hex");
 
@@ -166,7 +167,8 @@ function createStore() {
     return commit;
   };
 
-  const seed = (full, { files = {}, defaultBranch = "main" } = {}) => {
+  /** `modes` gives a path a git mode other than a regular file, e.g. "120000" for a symlink. */
+  const seed = (full, { files = {}, modes = {}, defaultBranch = "main" } = {}) => {
     const repo = ensureRepo(full, defaultBranch);
     repo.defaultBranch = defaultBranch;
     repo.refs.clear();
@@ -175,7 +177,7 @@ function createStore() {
     for (const [path, content] of Object.entries(files)) {
       const sha = putBlob(content);
       fileShas[path] = sha;
-      entries.push({ path, mode: "100644", type: "blob", sha });
+      entries.push({ path, mode: modes[path] || "100644", type: "blob", sha });
     }
     if (entries.length === 0) {
       repo.empty = true;
@@ -214,6 +216,62 @@ function createStore() {
     seed,
   };
 }
+
+// ---------------------------------------------------------------- tarballs
+
+/** One 512-byte ustar header. A name over 100 bytes goes in a pax "x" record before it, the way
+    git archive writes one. */
+const tarHeader = (name, size, type, linkname = "") => {
+  const h = Buffer.alloc(512);
+  h.write(Buffer.byteLength(name) > 100 ? name.slice(0, 50) : name, 0, 100, "utf8");
+  h.write("0000644\0", 100);
+  h.write("0000000\0", 108);
+  h.write("0000000\0", 116);
+  h.write(size.toString(8).padStart(11, "0") + "\0", 124);
+  h.write("00000000000\0", 136);
+  h.write(" ".repeat(8), 148);
+  h.write(type, 156);
+  h.write(linkname, 157, 100, "utf8");
+  h.write("ustar\0", 257);
+  h.write("00", 263);
+  let sum = 0;
+  for (const b of h) sum += b;
+  h.write(sum.toString(8).padStart(6, "0") + "\0 ", 148);
+  return h;
+};
+
+const pad512 = (buf) => Buffer.concat([buf, Buffer.alloc((512 - (buf.length % 512)) % 512)]);
+
+/** A pax record is "<len> key=value\n", where len counts the whole record, itself included. */
+const paxRecord = (key, value) => {
+  const rest = ` ${key}=${value}\n`;
+  let len = Buffer.byteLength(rest) + 1;
+  while (String(len).length + Buffer.byteLength(rest) !== len) len++;
+  return Buffer.from(`${len}${rest}`, "utf8");
+};
+
+/** The files of `entries` as a tar laid out like GitHub's: a global header naming the commit,
+    then everything under one top folder. A mode 120000 entry is a symlink to its blob's text. */
+const tarOf = (top, commitSha, entries, blobs) => {
+  const parts = [];
+  const add = (name, body, type, linkname = "") => {
+    if (Buffer.byteLength(name) > 100) {
+      const pax = paxRecord("path", name);
+      parts.push(tarHeader("PaxHeader", pax.length, "x"), pad512(pax));
+    }
+    parts.push(tarHeader(name, body.length, type, linkname), pad512(body));
+  };
+  const global = paxRecord("comment", commitSha);
+  parts.push(tarHeader("pax_global_header", global.length, "g"), pad512(global));
+  add(`${top}/`, Buffer.alloc(0), "5");
+  for (const e of entries) {
+    const bytes = blobs.get(e.sha) || Buffer.alloc(0);
+    if (e.mode === "120000") add(`${top}/${e.path}`, Buffer.alloc(0), "2", bytes.toString("utf8"));
+    else add(`${top}/${e.path}`, bytes, "0");
+  }
+  parts.push(Buffer.alloc(1024));
+  return Buffer.concat(parts);
+};
 
 // ---------------------------------------------------------------------- server
 
@@ -372,10 +430,38 @@ export function startFakeGitHub({ port = 8899, host = "127.0.0.1" } = {}) {
       });
     }
 
+    // The signed download URL a tarball request redirects to. Like codeload, it needs no token.
+    if (method === "GET" && segs[0] === "_codeload" && segs.length === 4) {
+      const full = `${segs[1]}/${segs[2]}`;
+      const repo = state.repos.get(full);
+      const treeSha = repo && state.resolveTree(full, segs[3]);
+      if (!treeSha) return notFound(res);
+      const commitSha = state.commits.has(segs[3]) ? segs[3] : state.headSha(full);
+      let entries = state.treeEntries(treeSha);
+      let blobs = state.blobs;
+      // What git archive does under .gitattributes: eol=crlf rewrites some files, export-ignore drops others.
+      const attrs = takeFault("archive-differs");
+      if (attrs) {
+        blobs = new Map(blobs);
+        entries = entries.filter((e) => !(attrs.omit || []).includes(e.path)).map((e) => {
+          if (!(attrs.crlf || []).includes(e.path)) return e;
+          blobs.set(`crlf-${e.sha}`, Buffer.from(state.blobs.get(e.sha).toString("utf8").replace(/\n/g, "\r\n")));
+          return { ...e, sha: `crlf-${e.sha}` };
+        });
+      }
+      const body = gzipSync(tarOf(`${repo.owner}-${repo.name}-${commitSha.slice(0, 7)}`, commitSha, entries, blobs));
+      res.writeHead(200, { "Content-Type": "application/x-gzip", "Content-Length": body.length });
+      return res.end(body);
+    }
+
     if (segs[0] !== "repos" || segs.length < 3) return notFound(res);
     const full = `${segs[1]}/${segs[2]}`;
     const repo = state.repos.get(full);
     if (!repo) return notFound(res);
+    // Real GitHub answers 404 for a repo the token cannot see, so a fully qualified name proves
+    // nothing about access.
+    const viewer = tokenOwner(req);
+    if (viewer && !state.visibleTo(viewer).includes(repo)) return notFound(res);
     const rest = segs.slice(3);
 
     // Real GitHub cannot write git objects into a repository with no commits: blobs, trees,
@@ -507,6 +593,12 @@ export function startFakeGitHub({ port = 8899, host = "127.0.0.1" } = {}) {
         encoding: "base64",
         content: wrap60(bytes.toString("base64")),
       });
+    }
+
+    // GET /repos/:o/:r/tarball/:ref — real GitHub redirects to a signed codeload URL.
+    if (method === "GET" && rest[0] === "tarball" && rest.length === 2) {
+      res.writeHead(302, { Location: `${url.origin}/_codeload/${full}/${rest[1]}` });
+      return res.end();
     }
 
     if (rest[0] !== "git") return notFound(res);
@@ -734,7 +826,7 @@ async function selfTest() {
 
   // raw read
   const raw = await fetch(`${B}/repos/${REPO}/contents/README.md`, {
-    headers: { accept: "application/vnd.github.raw", authorization: "Bearer pat-alice" },
+    headers: { accept: "application/vnd.github.raw", authorization: "Bearer pat-acme" },
   });
   const rawText = await raw.text();
   check(

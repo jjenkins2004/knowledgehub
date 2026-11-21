@@ -17,6 +17,8 @@ import {
   validatePath,
   validateReadPath,
 } from "./github.js";
+import { localCopyOf } from "./copy.js";
+import { read } from "./files.js";
 
 const KNOWN_VERSIONS = ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
 const FALLBACK_VERSION = "2025-06-18";
@@ -141,7 +143,7 @@ export const TOOLS = [
     name: "read",
     title: "Read files",
     description:
-      "Read files from a repo exactly as stored: whole files, several in one call, a window of lines from one file, or one section " +
+      "Read files from a repo: whole files, several in one call, a window of lines from one file, or one section " +
       "by its heading. Each file comes with its blob SHA, which commit_edits needs to replace or delete it. A long file read from " +
       "its first line also comes with a heading outline and line ranges. When a result is full, it says where to continue.",
     inputSchema: {
@@ -282,6 +284,11 @@ function str(v: unknown, field: string): string {
   return v;
 }
 
+const int = (v: unknown, name: string) => {
+  if (!Number.isInteger(v) || (v as number) < 1) throw new ToolError(`${name} must be a whole number of at least 1.`);
+  return v as number;
+};
+
 const plural = (n: number, word: string) => `${n.toLocaleString()} ${n === 1 ? word : word + "s"}`;
 
 /** The result budget docs/tool-interface.md sets, and says why it is 60,000. history and show_commit
@@ -365,8 +372,20 @@ async function callTool(user: User, name: string, args: Record<string, unknown>)
 
   const ctx = await resolveRepo(user, args.repo);
 
-  if (name === "glob" || name === "grep" || name === "read") {
+  if (name === "glob" || name === "grep") {
     return toolError(`${name} is not built yet on this server.`);
+  }
+
+  if (name === "read") {
+    const paths = args.paths;
+    if (!Array.isArray(paths) || paths.length < 1 || paths.length > 20) throw new ToolError("paths must be a list of 1 to 20 repo paths.");
+    const offset = args.offset === undefined ? undefined : int(args.offset, "offset");
+    const limit = args.limit === undefined ? undefined : int(args.limit, "limit");
+    const section = args.section === undefined ? undefined : str(args.section, "section");
+    if (section !== undefined && !section.trim()) throw new ToolError("section must name a heading.");
+    if ((offset ?? limit ?? section) !== undefined && paths.length !== 1) throw new ToolError("offset, limit and section work only with a single path.");
+    if (section !== undefined && (offset !== undefined || limit !== undefined)) throw new ToolError("section replaces offset and limit; pass one or the other.");
+    return text(await read(args.repo as string, await localCopyOf(ctx), paths, { offset, limit, section }, RESULT_BUDGET));
   }
 
   if (name === "commit_edits") {

@@ -200,6 +200,13 @@ ok("a deeper section stops at a shallower heading", !sec(DOC, "Notes").includes(
   ok("heading inside a fence is not addressable", msg.includes("No heading matched"), msg);
   ok("not-found lists the real headings", msg.includes("Real"), msg);
 }
+{
+  const dated = "# D\n\n## SHEIN to production (2026-09-18)\nbody\n\n## SHEIN to production costs\nx\n";
+  ok("the start of exactly one heading resolves", sec(dated, "SHEIN to production (").startsWith("## SHEIN to production (2026-09-18)"));
+  const msg = threw(() => sec(dated, "shein to"));
+  ok("a start shared by several headings lists them with their lines",
+    /matches 2 headings in a\.md; pass more/.test(msg) && msg.includes("SHEIN to production costs (line 6)"), msg);
+}
 ok("unclosed fence gets its own diagnostic", (threw(() => sec("# A\n\n```\n## Fake\n", "Fake")) || "").includes("unclosed"));
 ok("front matter is not addressable as a section",
   (threw(() => sec("---\ntitle: x\n---\n\n## Real\nbody\n", "title: x")) || "").includes("No heading matched"));
