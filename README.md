@@ -4,11 +4,10 @@ A small MCP server that lets a **claude.ai custom connector** do surgical markdo
 the GitHub repositories of one account, batching any number of changes into **exactly one commit**.
 
 Claude authenticates with OAuth 2.1 + DCR (which the connector form requires). Each person's
-consent secret selects their own GitHub PAT and their own account. Zero runtime dependencies, no
+consent secret selects their own GitHub PAT and their own account. Zero npm runtime dependencies, no
 database, all state in memory.
 
-This is **not** a GitHub MCP passthrough. It exposes seven tools and nothing else. Two of them,
-`glob` and `grep`, are declared but answer "not built yet".
+This is **not** a GitHub MCP passthrough. It exposes seven tools and nothing else.
 `docs/tool-interface.md` specifies every tool's results and how they are cut, including the
 changes still to build in `history`, `show_commit` and `create_repo`.
 
@@ -16,8 +15,8 @@ changes still to build in `history`, `show_commit` and `create_repo`.
 
 | Tool | What it does |
 | --- | --- |
-| `glob` | Not built yet. Finds files by path pattern. Read-only. |
-| `grep` | Not built yet. Searches file text with a regular expression. Read-only. |
+| `glob` | Finds files by path pattern. Read-only. |
+| `grep` | Searches file text with a regular expression. Read-only. |
 | `read` | Reads whole files, a line window or one section by heading. Read-only. |
 | `history` | Recent commits — who made each, when, and the message. Optional path filter. Read-only. |
 | `show_commit` | One commit — who made it, the message, and per-file diff. Read-only. |
@@ -84,7 +83,9 @@ stale the first time someone renamed a project outside the connector.
 
 ### Reading from a local copy
 
-`read` runs over a copy of the repository's files on the server's disk (`src/copy.ts`). Every
+`glob`, `grep` and `read` run over a copy of the repository's files on the server's disk
+(`src/copy.ts`). `glob` and `grep` run ripgrep over it, which the `Dockerfile` installs; a local
+run needs `rg` on the `PATH`. Every
 call first asks GitHub for the branch head with the caller's own PAT, so a copy is never served
 to a token that cannot see the repository, and a commit made anywhere is seen on the next call.
 Only a new head costs a download: one tarball, unpacked under the system temp folder, plus a
@@ -227,7 +228,7 @@ Both people add the same URL; the secret each types binds their session to their
 npm install && npm run build
 npm run test:unit       # 87 assertions: scanner, text edits, line deltas, byte fidelity — no network
 
-# integration: 279 assertions against a stateful fake GitHub
+# integration: 320 assertions against a stateful fake GitHub
 USER1_NAME=alice USER1_SECRET=secret-alice USER1_PAT=pat-alice \
 USER2_NAME=bob   USER2_SECRET=secret-bob   USER2_PAT=pat-bob \
 USER3_NAME=frank USER3_SECRET=secret-frank USER3_PAT=pat-frank \

@@ -1,5 +1,5 @@
-/* A copy of a repo's files on local disk at its current head, so read runs over real files.
-   README.md's "Reading from a local copy" gives the access check. */
+/* A copy of a repo's files on local disk at its current head, so glob, grep and read run over
+   real files. README.md's "Reading from a local copy" gives the access check. */
 
 import { randomBytes } from "node:crypto";
 import { mkdir, rename, rm, writeFile } from "node:fs/promises";

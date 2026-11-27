@@ -18,7 +18,7 @@ import {
   validateReadPath,
 } from "./github.js";
 import { localCopyOf } from "./copy.js";
-import { read } from "./files.js";
+import { glob, grep, read } from "./files.js";
 
 const KNOWN_VERSIONS = ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
 const FALLBACK_VERSION = "2025-06-18";
@@ -76,8 +76,7 @@ const EDIT_SCHEMA = {
 const REPO_PROP = { type: "string", description: "The repo to act on, by its name in the list in your instructions." };
 
 export const TOOLS = [
-  // docs/tool-interface.md specifies every tool's results; callTool answers "not built yet" for those
-  // still to build.
+  // docs/tool-interface.md specifies every tool's results.
   {
     name: "glob",
     title: "Find files",
@@ -111,7 +110,7 @@ export const TOOLS = [
       'most-matched files first ("12:" marks a matching line, "11-" a line around it); "files" gives each matching file with its ' +
       'count of matching lines, which also answers "how many"; "folders" gives the same counts per folder, the quickest way to see ' +
       "where a topic lives in a big repo. The first line always gives the totals and says when the result shows only part of them: " +
-      "then lines output shows the first passages of each file and lists the files it left out, and a long line is shortened to the " +
+      "then lines output shows the first matches of each file and lists the files it left out, and a long line is shortened to the " +
       "part around the match. Read whole files with read, and copy old_string for commit_edits from read output, not from these " +
       "numbered lines.",
     inputSchema: {
@@ -127,7 +126,7 @@ export const TOOLS = [
         },
         exclude: {
           anyOf: [{ type: "string" }, { type: "array", items: { type: "string" } }],
-          description: 'A folder or glob to skip, or a list of them, e.g. "research/".',
+          description: 'A folder or glob to skip, or a list of them, e.g. "research/" or "**/*.csv"; a glob is matched from the repo root.',
         },
         context: { type: "integer", minimum: 0, maximum: 20, description: "Lines shown before and after each match. Default 3." },
         output: { type: "string", enum: ["lines", "files", "folders"], description: 'Default "lines".' },
@@ -284,6 +283,11 @@ function str(v: unknown, field: string): string {
   return v;
 }
 
+const flag = (v: unknown, name: string) => {
+  if (v !== undefined && typeof v !== "boolean") throw new ToolError(`${name} must be true or false.`);
+  return v === true;
+};
+
 const int = (v: unknown, name: string) => {
   if (!Number.isInteger(v) || (v as number) < 1) throw new ToolError(`${name} must be a whole number of at least 1.`);
   return v as number;
@@ -372,8 +376,24 @@ async function callTool(user: User, name: string, args: Record<string, unknown>)
 
   const ctx = await resolveRepo(user, args.repo);
 
-  if (name === "glob" || name === "grep") {
-    return toolError(`${name} is not built yet on this server.`);
+  if (name === "glob") {
+    const pattern = str(args.pattern, "pattern");
+    if (!pattern) throw new ToolError('pattern must not be empty; "**" lists every file.');
+    return text(await glob(args.repo as string, await localCopyOf(ctx), pattern, RESULT_BUDGET));
+  }
+
+  if (name === "grep") {
+    const pattern = str(args.pattern, "pattern");
+    if (!pattern) throw new ToolError("pattern must not be empty.");
+    const path = args.path === undefined ? undefined : str(args.path, "path");
+    const exclude = args.exclude === undefined ? [] : Array.isArray(args.exclude) ? args.exclude : [args.exclude];
+    if (exclude.some((e) => typeof e !== "string" || !e)) throw new ToolError("exclude must be a folder, a glob, or a list of them.");
+    const context = args.context ?? 3;
+    if (!Number.isInteger(context) || (context as number) < 0 || (context as number) > 20) throw new ToolError("context must be a whole number from 0 to 20.");
+    const output = args.output ?? "lines";
+    if (output !== "lines" && output !== "files" && output !== "folders") throw new ToolError('output must be "lines", "files" or "folders".');
+    const at = { pattern, path, exclude, context: context as number, output, word: flag(args.word, "word"), caseSensitive: flag(args.case_sensitive, "case_sensitive") } as const;
+    return text(await grep(args.repo as string, await localCopyOf(ctx), at, RESULT_BUDGET));
   }
 
   if (name === "read") {

@@ -1,8 +1,8 @@
 # Tool interface
 
-Status: `commit_edits` and `read` are built as this file gives them, and `glob` and `grep` answer
-"not built yet". `history`, `show_commit` and `create_repo` run their old code, and the changes this
-file gives for them are still to build. The definitions models see (names, arguments,
+Status: `glob`, `grep`, `read` and `commit_edits` are built as this file gives them.
+`history`, `show_commit` and `create_repo` run their old code, and the changes this file gives
+for them are still to build. The definitions models see (names, arguments,
 descriptions) are in `TOOLS` in `src/mcp.ts`. This file specifies what every result looks like
 and how it is cut, which the descriptions only summarize. Examples below are shortened.
 
@@ -35,7 +35,8 @@ called.
 
 ## glob
 
-Paths in path order, with sizes. No content.
+Paths in path order, with sizes. No content. A pattern is matched from the repo root, so `*.md`
+lists the root's files and `**/*.md` every folder's.
 
     recruiting: 7 files match "companies/h*"
 
@@ -43,7 +44,8 @@ Paths in path order, with sizes. No content.
     companies/harvey.md               1.9 KB
 
 When the list does not fit, files are counted by folder one level below the folder every match
-shares, and the e.g. pattern in the message names the folder with the most files:
+shares, and the e.g. pattern in the message names the folder with the most files, when there is
+a folder to name:
 
     silky-context: 607 files match "**", too many to list, so here they are by folder. Narrow the pattern to list one, e.g. "work/**".
 
@@ -54,8 +56,10 @@ No match is an answer, not an error: `recruiting: no files match "companies/x*".
 
 ## grep
 
-ripgrep over the repo, case-insensitive unless `case_sensitive`. A match count counts matching
-lines. `exclude` given a folder skips `folder/**`; given a glob, skips what the glob matches.
+ripgrep over every file in the repo, hidden ones included and binary ones skipped,
+case-insensitive unless `case_sensitive`. A match count counts matching lines. `exclude` given a
+folder skips `folder/**`; given a glob, skips what the glob matches. Globs in `path` and
+`exclude` are matched from the repo root, as in `glob`.
 
 **lines** (default). Files most-matched first, ties in path order. Inside a file, passages in
 line order: a match with its context, merged where windows touch, `--` between passages, and no
@@ -67,10 +71,10 @@ line order: a match with its context, merged where windows touch, `--` between p
     65-- **Mon 2026-11-09 ...
     66:- **Wed 2026-11-18, 10:30-11:15 PST**: Palantir technical interview ...
 
-When everything does not fit, it tries 10, 5, 3, 2, then 1 passage per file before dropping
-the least-matched files, then lists what it left out:
+When everything does not fit, it tries 10, 5, 3, 2, then 1 match per file, each with its
+context, before dropping the least-matched files, then lists what it left out:
 
-    recruiting: 59 matches in 13 files for /.../; showing 45 from the 12 most-matched files (the first passage of each), the rest are listed at the end
+    recruiting: 59 matches in 13 files for /.../; showing 12 from the 12 most-matched files (the first match of each), the rest are listed at the end
     ...
     Also matching, not shown:
     leetcode/log.md   1 match

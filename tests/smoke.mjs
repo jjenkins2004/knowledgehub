@@ -167,10 +167,6 @@ const names = list.map((t) => t.name).sort();
 const TOOLS_BY_NAME = Object.fromEntries(list.map((t) => [t.name, t]));
 ok("EXACTLY the intended tools are exposed, no GitHub passthrough",
   JSON.stringify(names) === JSON.stringify(["commit_edits", "create_repo", "glob", "grep", "history", "read", "show_commit"]), JSON.stringify(names));
-for (const t of ["glob", "grep"]) {
-  const stub = await call(A, t, { pattern: "x" });
-  ok(`${t} is declared but answers that it is not built yet`, stub.isError && /not built yet/.test(stub.text), stub.text.slice(0, 200));
-}
 ok("every tool has a title, object schema and annotations",
   list.every((t) => t.title && t.inputSchema?.type === "object" && t.inputSchema.additionalProperties === false && t.annotations));
 ok("reads are readOnlyHint, commit_edits is destructiveHint",
@@ -986,6 +982,137 @@ gh.seed("alice/notes", { files: { "h1.md": "# One\n\nalpha\n", "h2.md": "# Two\n
     /past the end of dup\.md, which has 11 lines/.test((await call(A, "read", { repo: "reading", paths: ["dup.md"], offset: 99 })).text));
   ok("an empty section is refused", await refused({ paths: ["dup.md"], section: "" }));
   ok("a traversal path is refused", /must not contain/.test((await call(A, "read", { repo: "reading", paths: ["../etc/passwd"] })).text));
+}
+
+/* ---------------- glob and grep ---------------- */
+
+{
+  const PIPE = Array.from({ length: 80 }, (_, i) => (i === 9 ? "Palantir recruiter call" : i === 40 ? "palantir onsite" : i === 41 ? "palantir debrief" : `line ${i + 1}`)).join("\n") + "\n";
+  gh.seed("alice/search", {
+    files: {
+      "INDEX.md": "# search\n\nrouter\n",
+      "pipeline.md": PIPE,
+      "companies/halyard.md": "# Halyard\n",
+      "companies/harvey.md": "# Harvey\n\nnot a palantir competitor\n",
+      "companies/palantir.md": "# Palantir\n\npalantir notes\n",
+      "companies/sub/deep.md": "# Deep\n\npalantir deep\n",
+      "notes/pipeline.md": "# Notes\n",
+      ".hidden.md": "palantir hidden\n",
+      "img.png": Buffer.from("palantir\u0000\u0001"),
+      "crlf.md": "# C\r\npalantir crlf\r\n",
+      "long.md": "x".repeat(1500) + "needle" + "y".repeat(2000) + "\n",
+      "emoji.md": "ab" + "😀".repeat(400) + "needle" + "😀".repeat(400) + "\n",
+    },
+  });
+  gh.reset();
+  const g = (args) => call(A, "glob", { repo: "search", ...args });
+  const gr = (args) => call(A, "grep", { repo: "search", ...args });
+
+  const h = await g({ pattern: "companies/h*" });
+  ok("glob lists matching paths with sizes, in path order",
+    !h.isError && h.text === 'search: 2 files match "companies/h*"\n\ncompanies/halyard.md   10 B\ncompanies/harvey.md    36 B', h.text);
+  const top = await g({ pattern: "*.md" });
+  ok('glob\'s "*" stays in one folder', !top.isError && top.text.includes("INDEX.md") && !top.text.includes("companies/"), top.text);
+  ok("glob lists hidden files", top.text.includes(".hidden.md"), top.text);
+  const deep = await g({ pattern: "**/*palantir*" });
+  ok('glob\'s "**" crosses folders', /^companies\/palantir\.md /m.test(deep.text) && deep.text.startsWith('search: 1 file matches'), deep.text);
+  const none = await g({ pattern: "x*" });
+  ok("no glob match is an answer, not an error", !none.isError && none.text === 'search: no files match "x*".', none.text);
+  const badGlob = await g({ pattern: "{a" });
+  ok("an invalid glob is an error that says so", badGlob.isError && /pattern is not a valid glob/.test(badGlob.text), badGlob.text);
+  ok("an empty glob pattern is refused", (await g({ pattern: "" })).isError);
+  ok("glob in an empty repo finds nothing", (await call(A, "glob", { repo: "blank", pattern: "**" })).text === 'blank: no files match "**".');
+
+  const hits = await gr({ pattern: "palantir" });
+  ok("grep counts matching lines and files, most-matched first",
+    !hits.isError && hits.text.startsWith("search: 9 matches in 6 files for /palantir/, most-matched files first\n\npipeline.md\n"), hits.text.slice(0, 200));
+  ok("grep marks matches with : and the lines around them with -", /^10:Palantir recruiter call$/m.test(hits.text) && /^7-line 7$/m.test(hits.text), hits.text.slice(0, 400));
+  ok("windows that touch are merged, and -- separates the rest", /^13-line 13\n--\n38-line 38$/m.test(hits.text) && /^41:palantir onsite\n42:palantir debrief$/m.test(hits.text), hits.text.slice(0, 600));
+  ok("grep searches hidden files", hits.text.includes(".hidden.md"), hits.text);
+  ok("grep skips binary files", !hits.text.includes("img.png"), hits.text);
+  ok("a CRLF line is shown without its carriage return", /^2:palantir crlf$/m.test(hits.text) && !hits.text.includes("\r"), hits.text);
+
+  const tight = await gr({ pattern: "palantir", path: "pipeline.md", context: 0 });
+  ok("context 0 shows only matching lines, with no --", tight.text.endsWith("pipeline.md\n10:Palantir recruiter call\n41:palantir onsite\n42:palantir debrief"), tight.text);
+  const cased = await gr({ pattern: "Palantir", path: "pipeline.md", case_sensitive: true, context: 0 });
+  ok("case_sensitive matches case", /1 match in 1 file/.test(cased.text) && !cased.text.includes("onsite"), cased.text);
+  ok("word matches whole words only", /no matches for \/palan\//.test((await gr({ pattern: "palan", word: true })).text));
+
+  const filesOut = await gr({ pattern: "palantir", output: "files" });
+  ok('output "files" gives each file with its count, most first',
+    /, most first\n\npipeline\.md\s+3 matches\n/.test(filesOut.text) && /^companies\/palantir\.md\s+2 matches$/m.test(filesOut.text), filesOut.text);
+  const folders = await gr({ pattern: "palantir", output: "folders" });
+  ok('output "folders" gives counts per folder',
+    /, by folder\n\n/.test(folders.text) && /^companies\/\s+4 matches in 3 files$/m.test(folders.text) && /^\(files directly in the repo root\)\s+5 matches in 3 files$/m.test(folders.text), folders.text);
+
+  const inFolder = await gr({ pattern: "palantir", path: "companies/", output: "files" });
+  ok("path limits the search to a folder", /4 matches in 3 files/.test(inFolder.text) && !inFolder.text.includes("pipeline"), inFolder.text);
+  const inGlob = await gr({ pattern: "palantir", path: "companies/*", output: "files" });
+  ok("path as a glob is matched from the repo root", /3 matches in 2 files/.test(inGlob.text) && !inGlob.text.includes("deep"), inGlob.text);
+  const noPath = await gr({ pattern: "palantir", path: "nowhere/" });
+  ok("a path that does not exist is an error with the next step", noPath.isError && noPath.text === 'path "nowhere/" does not exist in search; find it with glob.', noPath.text);
+  const ex = await gr({ pattern: "palantir", exclude: ["companies/sub", "*.md"], output: "files" });
+  ok("exclude skips a folder and a glob", !ex.isError && /3 matches in 2 files/.test(ex.text) && !ex.text.includes("deep") && !ex.text.includes("pipeline"), ex.text);
+  const exIn = await gr({ pattern: "palantir", path: "companies/**", exclude: "companies/sub", output: "files" });
+  ok("exclude also applies inside a path glob", !exIn.isError && /3 matches in 2 files/.test(exIn.text) && !exIn.text.includes("deep"), exIn.text);
+  const exOne = await gr({ pattern: "palantir", exclude: "pipeline.md", output: "files" });
+  ok("exclude given one file skips only that file", !exOne.text.includes("\npipeline.md") && /6 matches in 5 files/.test(exOne.text), exOne.text);
+
+  const miss = await gr({ pattern: "zzz" });
+  ok("no grep match says how many files were searched", !miss.isError && miss.text === "search: no matches for /zzz/ in the 12 files searched.", miss.text);
+  ok("grep in an empty repo searched no files", (await call(A, "grep", { repo: "blank", pattern: "x" })).text === "blank: no matches for /x/ in the 0 files searched.");
+  const badRe = await gr({ pattern: "(" });
+  ok("an invalid regex is an error that quotes ripgrep", badRe.isError && /pattern is not a valid regular expression: .*regex parse error/.test(badRe.text), badRe.text);
+  const badPath = await gr({ pattern: "x", path: "{a" });
+  ok("an invalid glob in path is an error about the glob", badPath.isError && /^path or exclude is not a valid glob: /.test(badPath.text), badPath.text);
+  gh.seed("alice/latin", { files: { "latin.md": Buffer.from("caf\xe9 palantir\n", "latin1") } });
+  const latin = await call(A, "grep", { repo: "latin", pattern: "palantir" });
+  ok("a line that is not UTF-8 is still shown", /^1:caf\uFFFD palantir$/m.test(latin.text), latin.text);
+
+  const long = await gr({ pattern: "needle", path: "long.md" });
+  ok("a long matched line is shortened around the match",
+    /^1:\[1,400 chars\] …x{100}needley{394}… \[\+1,606 chars\]$/m.test(long.text), long.text.slice(0, 700));
+  const emoji = await gr({ pattern: "needle", path: "emoji.md" });
+  ok("a shortened line never splits a character",
+    emoji.text.includes("needle") && !/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(emoji.text), emoji.text.slice(0, 300));
+  ok("glob and grep are read-only", gh.log.every((x) => x.method === "GET"));
+
+  const refused = async (args) => (await gr({ pattern: "x", ...args })).isError;
+  ok("context over 20 is refused", await refused({ context: 21 }));
+  ok("an unknown output is refused", await refused({ output: "lines2" }));
+  ok("a non-boolean word is refused", await refused({ word: "yes" }));
+  ok("an empty exclude is refused", await refused({ exclude: [""] }));
+
+  // The budget: fewer matches per file first, then fewer files, then a list of the rest.
+  gh.seed("alice/dense", {
+    files: {
+      "big.md": Array.from({ length: 3000 }, (_, i) => `row ${i} needle ${"z".repeat(300)}`).join("\n") + "\n",
+      "small.md": "needle once\n",
+    },
+  });
+  const dense = await call(A, "grep", { repo: "dense", pattern: "needle" });
+  ok("a file with too many matches shows its first few, and every file is shown",
+    dense.text.length <= 60000 && /^dense: 3,001 matches in 2 files for \/needle\/; showing \d+ from the 2 most-matched files \(the first \d+ matches of each\)$/m.test(dense.text) &&
+    dense.text.includes("small.md\n1:needle once"), `len=${dense.text.length} ${dense.text.slice(0, 300)}`);
+  ok("it says how to see the rest of that file",
+    /^… [\d,]+ more matches in this file; grep with path "big\.md" for all of them$/m.test(dense.text), dense.text.slice(-300));
+
+  const manyFiles = (n, at) => Object.fromEntries(Array.from({ length: n }, (_, i) => [at(i), `needle ${"w".repeat(490)}\n`]));
+  gh.seed("alice/wide", { files: manyFiles(200, (i) => `m/f${String(i).padStart(4, "0")}.md`) });
+  const wide = await call(A, "grep", { repo: "wide", pattern: "needle", context: 0 });
+  ok("files that do not fit are listed after the ones shown",
+    wide.text.length <= 60000 && /showing (\d+) from the \1 most-matched files \(the first match of each\), the rest are listed at the end/.test(wide.text) &&
+    /\n\nAlso matching, not shown:\nm\/f\d{4}\.md   1 match\n/.test(wide.text) && wide.text.endsWith("m/f0199.md   1 match"), `len=${wide.text.length} ${wide.text.slice(-200)}`);
+  gh.seed("alice/wider", { files: manyFiles(1500, (i) => `${i < 900 ? "work" : "ref"}/a-longer-file-name-for-the-list-${String(i).padStart(4, "0")}.md`) });
+  const wider = await call(A, "grep", { repo: "wider", pattern: "needle", context: 0 });
+  ok("a long list of left-out files becomes a count",
+    wider.text.length <= 60000 && /\n\nAlso matching, not shown: [\d,]+ more files; use output "folders" to see where they are\.$/.test(wider.text), wider.text.slice(-200));
+  const widerFiles = await call(A, "grep", { repo: "wider", pattern: "needle", output: "files" });
+  ok('output "files" that does not fit falls back to folders',
+    /too many files to list, so here they are by folder/.test(widerFiles.text) && /^work\/\s+900 matches in 900 files$/m.test(widerFiles.text), widerFiles.text.slice(0, 300));
+  const wideGlob = await call(A, "glob", { repo: "wider", pattern: "**" });
+  ok("glob counts by folder when the list does not fit", wideGlob.text.length <= 60000 &&
+    wideGlob.text.startsWith('wider: 1,500 files match "**", too many to list, so here they are by folder. Narrow the pattern to list one, e.g. "work/**".'), wideGlob.text.slice(0, 300));
 }
 
 /* ---------------- repo is required, on every tool ---------------- */
