@@ -271,13 +271,6 @@ const toolError = (s: string) => ({ content: [{ type: "text", text: s }], isErro
 
 const clip = (s: string, n: number) => (s.length > n ? s.slice(0, n - 1) + "…" : s);
 
-/** claude.ai silently truncates a tool result around 150k characters. Silent truncation reads
-    as "that was everything", so cap below it and say so. Per-item caps bound the pieces; this
-    bounds the whole, including headers and notes. */
-const RESULT_CAP = 100_000;
-const capResult = (s: string) =>
-  s.length <= RESULT_CAP ? s : s.slice(0, RESULT_CAP) + `\n\n… output truncated at ${RESULT_CAP} characters; narrow the request (fewer commits, or a path filter).`;
-
 function str(v: unknown, field: string): string {
   if (typeof v !== "string") throw new ToolError(`${field} must be a string.`);
   return v;
@@ -295,11 +288,12 @@ const int = (v: unknown, name: string) => {
 
 const plural = (n: number, word: string) => `${n.toLocaleString()} ${n === 1 ? word : word + "s"}`;
 
-/** The result budget docs/tool-interface.md sets, and says why it is 60,000. history and show_commit
-    still cut at RESULT_CAP. */
+/** The result budget docs/tool-interface.md sets, and says why it is 60,000. */
 const RESULT_BUDGET = 60_000;
 const LINE_CAP = 500;
-/** Room kept per file for the newline before its header and its "… N more changed lines" line. */
+/** The most characters of one file's diff that show_commit returns. */
+const PATCH_CAP = 6000;
+/** Room kept per file for the newline before its header and one note line after it. */
 const TAIL_ROOM = 80;
 const clipLine = (s: string) => {
   if (s.length <= LINE_CAP) return s;
@@ -367,6 +361,42 @@ function savedText(label: string, message: string, r: CommitResult): string {
   return out;
 }
 
+/** A commit with the header of every changed file that fits the budget. The diffs share what is
+    left of it in file order, and a diff that does not fit is left out whole. */
+function commitText(label: string, c: Awaited<ReturnType<typeof showCommit>>): string {
+  const head = (f: (typeof c.files)[number]) =>
+    `--- ${f.filename} (${f.status}${f.previousFilename ? ` from ${f.previousFilename}` : ""}, +${f.additions} -${f.deletions}) ---`;
+  let top = `commit ${c.sha} in ${label}\nedited by: ${c.author}${c.email ? ` <${c.email}>` : ""}\ndate:      ${c.date}\n\n${c.message}`;
+  if (c.messageClipped) top += `\n… message truncated`;
+  top += "\n";
+  if (!c.files.length) top += `\n(no file changes visible in this commit)\n`;
+  // Long paths can make the headers alone pass the budget. The first TAIL_ROOM taken holds the note.
+  let left = RESULT_BUDGET - top.length - TAIL_ROOM;
+  const files: typeof c.files = [];
+  for (const f of c.files) {
+    if (head(f).length + TAIL_ROOM > left) break;
+    files.push(f);
+    left -= head(f).length + TAIL_ROOM;
+  }
+  const total = c.pagedByGitHub ? `${c.filesTotal} or more` : String(c.filesTotal);
+  const note = files.length < c.filesTotal || c.pagedByGitHub ? `\nnote: showing the first ${files.length} of ${total} changed files` : "";
+  let out = top;
+  for (const f of files) {
+    out += `\n${head(f)}\n`;
+    const patch = f.patch.slice(0, PATCH_CAP);
+    if (f.noDiff) out += "(no text diff: a binary file, a pure rename, or too large to diff)";
+    else if (!patch) out += "(empty diff)";
+    else if (patch.length > left) out += "(diff not shown: the result is full; read the file for its current text)";
+    else {
+      out += patch;
+      left -= patch.length;
+      if (patch.length < f.patch.length) out += `\n… diff cut at ${PATCH_CAP.toLocaleString()} characters; read the file for its current text`;
+    }
+    out += "\n";
+  }
+  return out + note;
+}
+
 /* ---------------- tool execution ---------------- */
 
 async function callTool(user: User, name: string, args: Record<string, unknown>) {
@@ -424,41 +454,23 @@ async function callTool(user: User, name: string, args: Record<string, unknown>)
     // filters are exactly what "who changed what" questions are made of.
     const path = args.path === undefined ? undefined : validateReadPath(args.path);
     const limit = typeof args.limit === "number" && Number.isFinite(args.limit) ? Math.min(100, Math.max(1, Math.floor(args.limit))) : 20;
-    const r = await history(ctx, path, limit);
-    if (!r.commits.length) return text(`No commits${path ? ` touching ${path}` : ""} on ${r.branch} in ${ctx.repo}.`);
-    const rows = r.commits
+    // At most 100 rows of about 140 characters, so the result never nears the budget.
+    const commits = await history(ctx, path, limit);
+    const touching = path ? ` touching ${path}` : "";
+    if (!commits.length) return text(`${args.repo}: no commits${touching}.`);
+    const rows = commits
       .map((c) => `${c.sha.slice(0, 7)}  ${(c.date || "").slice(0, 10)}  ${clip(c.author, 20).padEnd(20)}  ${clip(c.message, 100)}`)
       .join("\n");
     let out =
-      `${ctx.repo} on ${r.branch}${path ? ` — commits touching ${path}` : ""} (${r.commits.length}, newest first)\n\n` +
+      `${args.repo}: ${plural(commits.length, "commit")}${touching}, newest first\n\n` +
       `sha      date        edited by             message\n${rows}\n\n` +
       `Use show_commit with a sha to see the diff.`;
     if (path) out += `\nNote: this follows the path as it is named now; commits from before a rename are listed under the old path.`;
-    return text(capResult(out));
+    return text(out);
   }
 
   if (name === "show_commit") {
-    const c = await showCommit(ctx, str(args.sha, "sha"));
-    let out = `commit ${c.sha} in ${ctx.repo}\nedited by: ${c.author}${c.email ? ` <${c.email}>` : ""}\ndate:      ${c.date}\n\n${c.message}`;
-    if (c.messageClipped) out += `\n… message truncated`;
-    out += "\n";
-    if (!c.files.length) out += `\n(no file changes visible in this commit)`;
-    for (const f of c.files) {
-      const renamed = f.previousFilename ? ` from ${f.previousFilename}` : "";
-      out += `\n--- ${f.filename} (${f.status}${renamed}, +${f.additions} -${f.deletions}) ---\n`;
-      // "no textual diff" and "truncated" are different facts and must not both be claimed.
-      if (f.patch) out += f.patch;
-      else if (f.clipped) out += "(diff omitted — this commit's total diff budget was spent)";
-      else if (f.noDiff) out += "(no textual diff: binary file, a pure rename, or too large for GitHub to diff)";
-      else out += "(empty diff)";
-      if (f.clipped && f.patch) out += `\n… diff truncated; read "${f.filename}" for the current full text`;
-      out += "\n";
-    }
-    const notes: string[] = [];
-    if (c.filesShown < c.filesTotal) notes.push(`showing ${c.filesShown} of ${c.filesTotal} changed files`);
-    if (c.pagedByGitHub) notes.push(`GitHub returned only the first ${c.files.length ? 300 : 0} files of this commit${c.totalChanges ? ` (${c.totalChanges} total line changes)` : ""}`);
-    if (notes.length) out += `\n${notes.map((n) => `note: ${n}`).join("\n")}`;
-    return text(capResult(out));
+    return text(commitText(args.repo as string, await showCommit(ctx, str(args.sha, "sha"))));
   }
 
   return null; // unknown tool -> caller emits a protocol error
@@ -480,16 +492,17 @@ async function createRepoTool(user: User, args: Record<string, unknown>) {
   const r = await createRepo(ctx, name, overview, description, isPrivate);
   // The account is GitHub's answer, not a configured guess: a token that collaborates on someone
   // else's repos still creates new ones in its OWN account, and saying which is the point.
-  let out = `Created ${r.repo} (${r.private ? "private" : "public"})\n${r.url}`;
+  let out = `Created ${r.repo} (${r.private ? "private" : "public"})`;
+  out += r.tagged
+    ? ", tagged remote-context."
+    : `. It could not be tagged remote-context, so new chats won't list it until it is; the user can add that topic in the repo's settings on GitHub.`;
   if (r.seeded) {
-    out +=
-      `\n\nSeeded ${r.seeded.path} on ${r.branch} in commit ${r.seeded.sha.slice(0, 7)}\n\n` +
-      `Reachable now: pass repo:"${name}" to glob, grep, read and commit_edits. No reconfiguration is needed.`;
+    out += `\nSeeded ${r.seeded.path} in commit ${r.seeded.sha.slice(0, 7)}.\nUse repo: "${name}" with glob, grep, read and commit_edits.`;
   } else {
     out +=
-      `\n\nThe repository exists but is EMPTY: its INDEX.md could not be written.\n${r.seedError}\n\n` +
-      `Nothing else was changed and the repository was not deleted. Finish it with a single call:\n` +
-      `commit_edits({repo:"${name}", message:"Add INDEX.md", edits:[{path:"INDEX.md", content:"# ${name}\\n\\n…"}]})`;
+      `\nINDEX.md could not be written, so the repo is empty: ${r.seedError}\n` +
+      `The repo was not deleted. Finish it with one call:\n` +
+      `commit_edits({repo: "${name}", message: "Add INDEX.md", edits: [{path: "INDEX.md", content: "# ${name}\\n\\n…"}]})`;
   }
   return text(out);
 }

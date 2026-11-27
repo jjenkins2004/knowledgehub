@@ -1,8 +1,6 @@
 # Tool interface
 
-Status: `glob`, `grep`, `read` and `commit_edits` are built as this file gives them.
-`history`, `show_commit` and `create_repo` run their old code, and the changes this file gives
-for them are still to build. The definitions models see (names, arguments,
+Status: every tool is built as this file gives it. The definitions models see (names, arguments,
 descriptions) are in `TOOLS` in `src/mcp.ts`. This file specifies what every result looks like
 and how it is cut, which the descriptions only summarize. Examples below are shortened.
 
@@ -22,8 +20,8 @@ connector before the redesign.
 **Result budget: 60,000 characters.** Claude Code cuts an MCP tool result at 25,000 tokens by
 default and claude.ai at about 150,000 characters. Notes heavy with tables run near 3 characters
 a token, so 60,000 stays under both. The trials used 20,000, and three tasks lost a round to it.
-A cut result always says what was cut and how to narrow or continue. The old code in `history`
-and `show_commit` still cuts at 100,000.
+A cut result always says what was cut and, when another call can get the rest, how to narrow or
+continue.
 
 **Errors** name the path or repo and the next step, e.g.
 `companies/x.md does not exist in recruiting; find it with glob.` An error names GitHub only when
@@ -208,9 +206,8 @@ An `old_string` that is not in the file also lists the lines that nearly match. 
 
     Use show_commit with a sha to see the diff.
 
-With a path, a last line notes that renames are not followed. Still to build: the header above,
-with the repo as the handshake lists it and no branch (the old code writes
-`owner/recruiting on main — commits touching pipeline.md`).
+With a path, a last line notes that renames are not followed. No commits:
+`recruiting: no commits touching pipeline.md.`
 
 ## show_commit
 
@@ -225,9 +222,13 @@ with the repo as the handshake lists it and no branch (the old code writes
     -...
     +...
 
-Still to build: the repo named as the handshake lists it, and notes that don't name GitHub. A
-commit whose file list was cut says `showing the first 300 of its changed files`, and a file with
-no diff says `no text diff (a binary file, a pure rename, or too large to diff)`.
+Every changed file's header is shown, up to 100 files and as many as fit the budget. The diffs
+share what is left of the budget in file order; one that does not fit says
+`(diff not shown: the result is full; read the file for its current text)`, and each file's diff
+stops at 6,000 characters with `… diff cut at 6,000 characters; read the file for its current
+text`. A commit with more files than are shown ends with a note such as
+`note: showing the first 100 of 300 or more changed files`, and a file with no diff says
+`(no text diff: a binary file, a pure rename, or too large to diff)`.
 
 ## create_repo
 
@@ -240,12 +241,10 @@ changes cannot be one transaction, so each is reported:
     Use repo: "health" with glob, grep, read and commit_edits.
 
 If tagging fails, the repo still exists, and the result says new chats won't list it until it is
-tagged. If seeding fails, the repo is empty and is not deleted, and the result gives the call
-that finishes it:
+tagged, which the user can do in the repo's settings on GitHub. If seeding fails, the repo is
+empty and is not deleted, and the result gives the call that finishes it:
 
     commit_edits({repo: "health", message: "Add INDEX.md", edits: [{path: "INDEX.md", content: "# health\n\n…"}]})
-
-Still to build: the tag, and a result without links or the branch.
 
 ## Removed
 

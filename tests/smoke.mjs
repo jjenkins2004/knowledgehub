@@ -717,15 +717,23 @@ gh.seed("alice/notes", { files: { "h1.md": "# One\n\nalpha\n", "h2.md": "# Two\n
 
   const h = await call(A, "history", {});
   ok("history lists commits newest first", !h.isError && h.text.includes("edit two") && h.text.includes("edit one"), h.text.slice(0, 200));
+  ok("history's header names the repo as given, with no branch",
+    /^notes: \d+ commits, newest first\n\nsha      date        edited by             message\n/.test(h.text) && !h.text.includes("main"), h.text.slice(0, 200));
   ok("history names who made the edit, not the bot", /^[0-9a-f]{7}  \S+  alice\s/m.test(h.text) && !/remote-context-mcp/.test(h.text), h.text.slice(0, 200));
 
   const scoped = await call(A, "history", { path: "h1.md" });
   ok("history scoped to a path shows only its commits", scoped.text.includes("edit one") && !scoped.text.includes("edit two"), scoped.text.slice(0, 300));
+  ok("a path's history says so and notes renames are not followed",
+    /^notes: \d+ commits? touching h1\.md, newest first\n/.test(scoped.text) && /\nNote: this follows the path as it is named now; .*\.$/.test(scoped.text), scoped.text);
+  ok("a path with no commits says so", (await call(A, "history", { path: "nope.md" })).text === "notes: no commits touching nope.md.");
+  gh.seed("alice/void", { files: {} });
+  ok("an empty repo has no commits", (await call(A, "history", { repo: "void" })).text === "void: no commits.");
 
   const sha = /^([0-9a-f]{7})\s/m.exec(h.text.split("sha      date")[1] || "")?.[1];
   ok("history exposes a usable sha", !!sha, h.text.slice(0, 300));
   const show = await call(A, "show_commit", { sha });
   ok("show_commit returns the diff", !show.isError && show.text.includes("commit ") && /[-+]/.test(show.text), show.text.slice(0, 300));
+  ok("show_commit names the repo as given", /^commit [0-9a-f]{40} in notes\n/.test(show.text), show.text.slice(0, 100));
   ok("show_commit names the changed file", show.text.includes("h2.md") || show.text.includes("h1.md"), show.text.slice(0, 300));
 
   ok("show_commit rejects a non-sha", (await call(A, "show_commit", { sha: "not-a-sha" })).isError);
@@ -780,10 +788,10 @@ gh.seed("alice/notes", { files: { "h1.md": "# One\n\nalpha\n", "h2.md": "# Two\n
   const huge = "x".repeat(200000);
   await call(A, "commit_edits", { message: "m", edits: [{ path: "big.md", old_string: "seed", new_string: "seed2" }] });
   const hist = await call(A, "history", { limit: 1 });
-  ok("REGRESSION a history result stays under the result cap", hist.text.length < 120000, `len=${hist.text.length}`);
+  ok("REGRESSION a history result stays within the budget", hist.text.length <= 60000, `len=${hist.text.length}`);
   const shaB = /^([0-9a-f]{7})/m.exec((hist.text.split("sha      date")[1] || "").trim())?.[1];
   const sc = await call(A, "show_commit", { sha: shaB });
-  ok("REGRESSION a show_commit result stays under the result cap", sc.text.length < 120000, `len=${sc.text.length}`);
+  ok("REGRESSION a show_commit result stays within the budget", sc.text.length <= 60000, `len=${sc.text.length}`);
   ok("REGRESSION limit is clamped, not trusted", !(await call(A, "history", { limit: 1e999 })).isError);
   ok("REGRESSION a fractional limit does not break the request", !(await call(A, "history", { limit: 1.5 })).isError);
 
@@ -793,14 +801,13 @@ gh.seed("alice/notes", { files: { "h1.md": "# One\n\nalpha\n", "h2.md": "# Two\n
   const monster = gh.state.externalEdit("alice/notes", "cap.md", "# Cap\n\ny\n");
   monster.message = "M".repeat(300000);
   const hh = await call(A, "history", { limit: 5 });
-  ok("REGRESSION a giant commit message cannot blow up a history result", hh.text.length < 120000, `len=${hh.text.length}`);
+  ok("REGRESSION a giant commit message cannot blow up a history result", hh.text.length <= 60000, `len=${hh.text.length}`);
   const sc2 = await call(A, "show_commit", { sha: monster.sha });
-  ok("REGRESSION a giant commit message cannot blow up a show_commit result", sc2.text.length < 120000, `len=${sc2.text.length}`);
+  ok("REGRESSION a giant commit message cannot blow up a show_commit result", sc2.text.length <= 60000, `len=${sc2.text.length}`);
   ok("REGRESSION truncation is disclosed rather than silent", /truncated/i.test(sc2.text), sc2.text.slice(-200));
 
-  // The per-item caps bound the pieces; this proves the whole-result backstop is real. 100
-  // files with long paths make headers alone exceed the cap, which is reachable on a real
-  // repo with deep directory trees.
+  // 100 files with long paths, which a repo with deep folders can have: every header still
+  // shows and the result still fits the budget.
   gh.seed("alice/notes", { files: { "root.md": "# R\n\nx\n" } });
   const longDir = "d".repeat(180);
   const many = Array.from({ length: 100 }, (_, i) => ({
@@ -813,13 +820,36 @@ gh.seed("alice/notes", { files: { "h1.md": "# One\n\nalpha\n", "h2.md": "# Two\n
     bulk.text.length <= 60000 && (bulk.text.match(/ · created · /g) || []).length === 100, `len=${bulk.text.length}`);
   const bulkSha = /saved as ([0-9a-f]{7})/.exec(bulk.text)?.[1];
   const bigShow = await call(A, "show_commit", { sha: bulkSha });
-  // The per-item caps (message 4000, 100 files, 6000/patch, 60000 total patch) hold the output
-  // well under the whole-result backstop even at maximum path length — so RESULT_CAP should
-  // stay unreachable. Assert the bound itself; if this ever climbs toward 100k, a per-item cap
-  // has regressed.
-  ok("REGRESSION a 100-file show_commit stays far below the result cap", bigShow.text.length < 90000, `len=${bigShow.text.length}`);
+  ok("REGRESSION a 100-file show_commit fits the budget", bigShow.text.length <= 60000, `len=${bigShow.text.length}`);
   ok("REGRESSION a 100-file show_commit still renders every file", (bigShow.text.match(/^--- /gm) || []).length === 100,
     `files rendered=${(bigShow.text.match(/^--- /gm) || []).length}`);
+
+  // Paths long enough that the headers alone pass the budget: only the files that fit are listed.
+  gh.seed("alice/notes", { files: { "root.md": "# R\n\nx\n" } });
+  const deepPaths = await call(A, "commit_edits", {
+    message: "deep",
+    edits: Array.from({ length: 100 }, (_, i) => ({ path: `${"p".repeat(250)}/${"q".repeat(250)}/${String(i).padStart(3, "0")}-x.md`, content: "# D\n" })),
+  });
+  const deepShow = await call(A, "show_commit", { sha: /saved as ([0-9a-f]{7})/.exec(deepPaths.text)?.[1] });
+  const listed = Number(/\nnote: showing the first (\d+) of 100 changed files$/.exec(deepShow.text)?.[1]);
+  ok("headers that pass the budget list the files that fit and say how many",
+    !deepPaths.isError && deepShow.text.length <= 60000 && listed > 0 && listed < 100 && (deepShow.text.match(/^--- /gm) || []).length === listed,
+    `len=${deepShow.text.length} listed=${listed} ${deepPaths.text.slice(0, 200)}`);
+
+  // Diffs share the budget: one that does not fit is left out whole, and one file's diff stops at 6,000 characters.
+  gh.seed("alice/notes", { files: { "root.md": "# R\n\nx\n" } });
+  const wideDiffs = await call(A, "commit_edits", {
+    message: "wide",
+    edits: Array.from({ length: 15 }, (_, i) => ({ path: `w${String(i).padStart(2, "0")}.md`, content: `${"w".repeat(5000)}\n` })),
+  });
+  const wideShow = await call(A, "show_commit", { sha: /saved as ([0-9a-f]{7})/.exec(wideDiffs.text)?.[1] });
+  ok("diffs that do not fit are left out whole, and every file is still listed",
+    wideShow.text.length <= 60000 && (wideShow.text.match(/^--- w\d\d\.md /gm) || []).length === 15 &&
+    /^\(diff not shown: the result is full; read the file for its current text\)$/m.test(wideShow.text), `len=${wideShow.text.length}`);
+  const oneWide = await call(A, "commit_edits", { message: "one wide", edits: [{ path: "huge-line.md", content: `${"h".repeat(7000)}\n` }] });
+  const oneShow = await call(A, "show_commit", { sha: /saved as ([0-9a-f]{7})/.exec(oneWide.text)?.[1] });
+  ok("one file's diff stops at 6,000 characters and says so",
+    /\n… diff cut at 6,000 characters; read the file for its current text\n/.test(oneShow.text) && oneShow.text.length < 7000, oneShow.text.slice(-200));
 }
 
 // author is null on real commits whose email is not linked to a GitHub account.
@@ -1148,18 +1178,22 @@ gh.seed("alice/second", { files: { "INDEX.md": "# second\n\nthe second project's
 for (const r of ["alice/notes", "alice/second"]) gh.state.collaborators.set(r, new Set(["frank"]));
 
 {
-  const here = await call(A, "history", {});
-  ok("omitting repo uses the default repo", here.text.includes("alice/notes on main"), here.text.slice(0, 120));
+  // Which repos a call read, from the request log.
+  const touched = () => [...new Set(gh.log.filter((r) => r.path.startsWith("/repos/")).map((r) => r.path.split("/").slice(2, 4).join("/")))];
+  gh.log.length = 0;
+  const here = await call(A, "history", { repo: "notes" });
+  ok("a bare name resolves to the repo it names", here.text.startsWith("notes: ") && touched().join() === "alice/notes", touched().join());
 
   gh.log.length = 0;
   const other = await call(A, "history", { repo: "second" });
-  ok("a bare name resolves against the configured owner", other.text.includes("alice/second on main"), other.text.slice(0, 120));
+  ok("a bare name resolves against the repos the token can see", other.text.startsWith("second: ") && touched().join() === "alice/second", touched().join());
   ok("only the named repo is touched",
     gh.log.filter((r) => r.path.startsWith("/repos/")).every((r) => r.path.startsWith("/repos/alice/second")),
     JSON.stringify(gh.log.filter((r) => r.path.startsWith("/repos/") && !r.path.startsWith("/repos/alice/second")).map((r) => r.path)));
 
+  gh.log.length = 0;
   const full = await call(A, "history", { repo: "alice/second" });
-  ok("owner/name form resolves too", full.text.includes("alice/second on main"));
+  ok("owner/name form resolves too", full.text.startsWith("alice/second: ") && touched().join() === "alice/second", touched().join());
 
   gh.log.length = 0;
   const foreign = await call(A, "history", { repo: "wiki" });
@@ -1187,6 +1221,11 @@ for (const r of ["alice/notes", "alice/second"]) gh.state.collaborators.set(r, n
   gh.log.length = 0;
   const r = await call(A, "create_repo", { name: "brand-new", overview: "What this repo holds.\n\n- one\n- two\n" });
   ok("create_repo succeeds", !r.isError && /Created alice\/brand-new/.test(r.text), r.text.slice(0, 300));
+  ok("create_repo reports the repo, its tag and its seed, with no link or branch",
+    /^Created alice\/brand-new \(private\), tagged remote-context\.\nSeeded INDEX\.md in commit [0-9a-f]{7}\.\nUse repo: "brand-new" with glob, grep, read and commit_edits\.$/.test(r.text) &&
+    !/https?:|main/.test(r.text), r.text);
+  ok("the new repo is tagged remote-context", (gh.state.repos.get("alice/brand-new").topics || []).includes("remote-context"));
+  ok("the next chat's handshake lists it", (await initialize(A)).body.result.instructions.includes("\n- brand-new"));
   ok("create_repo defaults to private", /\(private\)/.test(r.text), r.text.slice(0, 120));
   ok("create_repo POSTed to the user endpoint",
     gh.log.some((x) => x.method === "POST" && x.path === "/user/repos"), JSON.stringify(gh.log.map((x) => `${x.method} ${x.path}`)));
@@ -1200,12 +1239,12 @@ for (const r of ["alice/notes", "alice/second"]) gh.state.collaborators.set(r, n
   ok("no other repository was written",
     gh.log.filter((x) => x.method !== "GET" && x.path.startsWith("/repos/") && !x.path.startsWith("/repos/alice/brand-new")).length === 0,
     JSON.stringify(gh.log.filter((x) => x.method !== "GET" && x.path.startsWith("/repos/")).map((x) => `${x.method} ${x.path}`)));
-  ok("create_repo says the repo is usable immediately", /repo:"brand-new"/.test(r.text), r.text.slice(-300));
+  ok("create_repo says the repo is usable immediately", /repo: "brand-new"/.test(r.text), r.text.slice(-300));
 
 
   // It is reachable with no reconfiguration — the whole point of owner-wide reach.
   const l = await call(A, "history", { repo: "brand-new" });
-  ok("the new repo is reachable with no redeploy", !l.isError && l.text.includes("alice/brand-new on main"), l.text.slice(0, 160));
+  ok("the new repo is reachable with no redeploy", !l.isError && l.text.startsWith("brand-new: 1 commit, newest first"), l.text.slice(0, 160));
 
   gh.log.length = 0;
   const dupe = await call(A, "create_repo", { name: "brand-new", overview: "again" });
@@ -1224,13 +1263,26 @@ for (const r of ["alice/notes", "alice/second"]) gh.state.collaborators.set(r, n
     const F = (await tokenFor("secret-frank")).tok.access_token;
     repoOf.set(F, "notes");
     const reach = await call(F, "history", { repo: "notes" });
-    ok("a PAT that owns nothing still reaches what it collaborates on", !reach.isError && reach.text.includes("alice/notes on main"), reach.text.slice(0, 160));
+    ok("a PAT that owns nothing still reaches what it collaborates on",
+      !reach.isError && reach.text.startsWith("notes: ") && gh.log.some((x) => x.path.startsWith("/repos/alice/notes/") && x.authorization === "Bearer pat-frank"), reach.text.slice(0, 160));
     const mine = await call(F, "create_repo", { name: "franks-thing", overview: "his" });
     ok("create_repo names the account GitHub actually created under",
       !mine.isError && /Created frank\/franks-thing/.test(mine.text), mine.text.slice(0, 220));
     ok("the repo really is under the token's own account", !!gh.state.repos.get("frank/franks-thing"));
     ok("and not under the account whose repos it collaborates on", !gh.state.repos.has("alice/franks-thing"));
   }
+
+  gh.fault("403-topics");
+  const untagged = await call(A, "create_repo", { name: "untagged", overview: "x" });
+  ok("a repo that could not be tagged still exists, and the result says new chats won't list it",
+    !untagged.isError && /It could not be tagged remote-context, so new chats won't list it until it is/.test(untagged.text) &&
+    /Seeded INDEX\.md/.test(untagged.text) && !!gh.state.repos.get("alice/untagged"), untagged.text);
+  gh.fault("500-contents");
+  const unseeded = await call(A, "create_repo", { name: "unseeded", overview: "x" });
+  ok("a repo that could not be seeded is kept, with the call that finishes it",
+    !unseeded.isError && /INDEX\.md could not be written, so the repo is empty: /.test(unseeded.text) &&
+    unseeded.text.endsWith('commit_edits({repo: "unseeded", message: "Add INDEX.md", edits: [{path: "INDEX.md", content: "# unseeded\\n\\n…"}]})') &&
+    !!gh.state.repos.get("alice/unseeded"), unseeded.text);
 
   gh.fault("403-create");
   const denied = await call(A, "create_repo", { name: "denied", overview: "x" });

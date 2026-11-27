@@ -317,24 +317,21 @@ export async function history(ctx: Ctx, path: string | undefined, limit: number)
   const q = new URLSearchParams({ sha: branch, per_page: String(limit) });
   if (path) q.set("path", path);
   const r = await gh(ctx, `/repos/${ctx.repo}/commits?${q}`);
-  if (r.status === 409) return { branch, commits: [] as any[] }; // empty repo
+  if (r.status === 409) return []; // empty repo
   // branchOf already proved the repo readable, so a 404 here is an unknown branch, not a
   // permissions problem — reporting it as one sends the operator to audit token scopes.
   if (r.status === 404) {
     bail(`Branch "${branch}" does not exist on ${ctx.repo}.`);
   }
   if (r.status !== 200) classify(ctx, r, "reading the commit history", true);
-  const commits = (Array.isArray(r.body) ? r.body : []).map((c: any) => ({
+  return (Array.isArray(r.body) ? r.body : []).map((c: any) => ({
     sha: String(c?.sha ?? ""),
     author: editorOf(c),
     date: c?.commit?.author?.date || "",
     message: String(c?.commit?.message ?? "").split("\n")[0],
   }));
-  return { branch, commits };
 }
 
-const PATCH_CAP = 6000;
-const TOTAL_PATCH_CAP = 60000;
 const MESSAGE_CAP = 4000;
 const MAX_FILES_RENDERED = 100;
 /** GitHub paginates a commit's files at 300 per page and we deliberately do not follow the
@@ -354,31 +351,21 @@ export async function showCommit(ctx: Ctx, sha: string) {
 
   const resolved = String(r.body?.sha ?? "");
   if (resolved && !resolved.toLowerCase().startsWith(sha.toLowerCase())) {
-    bail(`GitHub resolved "${sha}" to a different commit (${resolved.slice(0, 12)}…). Pass the full SHA.`);
+    bail(`"${sha}" resolved to a different commit (${resolved.slice(0, 12)}…). Pass the full SHA.`);
   }
 
   const visible: any[] = Array.isArray(r.body?.files) ? r.body.files : [];
 
-  let budget = TOTAL_PATCH_CAP;
-  const files = visible.slice(0, MAX_FILES_RENDERED).map((f: any) => {
-    // A non-string patch would make `budget` NaN and silently disable the cap for the rest.
-    let patch: string = typeof f?.patch === "string" ? f.patch : "";
-    let clipped = false;
-    if (patch.length > PATCH_CAP) { patch = patch.slice(0, PATCH_CAP); clipped = true; }
-    if (patch.length > budget) { patch = patch.slice(0, Math.max(0, budget)); clipped = true; }
-    budget -= patch.length;
-    return {
-      filename: String(f?.filename ?? "(unknown)"),
-      previousFilename: typeof f?.previous_filename === "string" ? f.previous_filename : "",
-      status: String(f?.status ?? "modified"),
-      additions: Number(f?.additions ?? 0),
-      deletions: Number(f?.deletions ?? 0),
-      patch,
-      clipped,
-      // No patch key at all: binary, or a diff GitHub judged too large.
-      noDiff: typeof f?.patch !== "string",
-    };
-  });
+  const files = visible.slice(0, MAX_FILES_RENDERED).map((f: any) => ({
+    filename: String(f?.filename ?? "(unknown)"),
+    previousFilename: typeof f?.previous_filename === "string" ? f.previous_filename : "",
+    status: String(f?.status ?? "modified"),
+    additions: Number(f?.additions ?? 0),
+    deletions: Number(f?.deletions ?? 0),
+    patch: typeof f?.patch === "string" ? f.patch : "",
+    // No patch key at all: binary, or a diff GitHub judged too large.
+    noDiff: typeof f?.patch !== "string",
+  }));
 
   return {
     sha: resolved || sha,
@@ -388,10 +375,8 @@ export async function showCommit(ctx: Ctx, sha: string) {
     message: String(r.body?.commit?.message ?? "").slice(0, MESSAGE_CAP),
     messageClipped: String(r.body?.commit?.message ?? "").length > MESSAGE_CAP,
     files,
-    filesShown: files.length,
     filesTotal: visible.length,
     pagedByGitHub: visible.length >= GITHUB_FILE_PAGE,
-    totalChanges: Number(r.body?.stats?.total ?? 0),
   };
 }
 
@@ -458,17 +443,16 @@ export const REPO_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 
 export type CreateRepoResult = {
   repo: string;
-  url: string;
   private: boolean;
-  branch: string;
+  /** Whether the repo carries CONTEXT_TOPIC, which lists it in the next chat's handshake. */
+  tagged: boolean;
   seeded: { sha: string; path: string } | null;
   seedError: string | null;
 };
 
-/** Two GitHub effects that cannot be one transaction: the repo, then its first commit. They are
-    reported separately and honestly. A failed seed leaves an empty repo and says so, naming the
-    call that finishes the job — it does NOT delete the repo it just made, because destroying a
-    namespace to tidy up an error is a far worse failure than an empty repo. */
+/** Creates the repo, tags it with CONTEXT_TOPIC and seeds its INDEX.md. A failed tag or seed
+    comes back in the result (`tagged: false`, `seedError`) and is never thrown; the repo is
+    kept either way, for the reason the README's "Creating a repository" gives. */
 export async function createRepo(
   ctx: Ctx,
   name: string,
@@ -499,21 +483,22 @@ export async function createRepo(
   }
   if (r.status !== 201) classify(ctx, r, `creating the repository "${name}"`);
 
-  forgetRoster(ctx.id);
   const repo: string = r.body?.full_name || name;
-  if (!/^[^/]+\/[^/]+$/.test(repo)) bail(`GitHub did not return a full repository name for "${name}" (got "${repo}").`);
-  const branch: string = r.body?.default_branch || "main";
-  const url: string = r.body?.html_url || `https://github.com/${repo}`;
-  defaultBranches.set(repo, branch);
+  if (!/^[^/]+\/[^/]+$/.test(repo)) bail(`The repository "${name}" was created, but its owner did not come back (got "${repo}"). Tell the user.`);
+  defaultBranches.set(repo, r.body?.default_branch || "main");
 
   const child: Ctx = { id: ctx.id, pat: ctx.pat, repo };
+  // A new repo has no topics, so replacing them adds just this one.
+  const tagged = await gh(child, `/repos/${repo}/topics`, { method: "PUT", body: { names: [CONTEXT_TOPIC] } })
+    .then((t) => t.status === 200, () => false);
+  forgetRoster(ctx.id);
   const seedPath = "INDEX.md";
   const body = `# ${name}\n\n${overview.replace(/\s+$/, "")}\n`;
   try {
     const commit = await commitEdits(child, `Add ${seedPath}`, [{ path: seedPath, content: body }]);
-    return { repo, url, private: !!r.body?.private, branch, seeded: { sha: commit.sha, path: seedPath }, seedError: null };
+    return { repo, private: !!r.body?.private, tagged, seeded: { sha: commit.sha, path: seedPath }, seedError: null };
   } catch (err) {
-    return { repo, url, private: !!r.body?.private, branch, seeded: null, seedError: err instanceof Error ? err.message : String(err) };
+    return { repo, private: !!r.body?.private, tagged, seeded: null, seedError: err instanceof Error ? err.message : String(err) };
   }
 }
 

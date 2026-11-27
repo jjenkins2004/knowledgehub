@@ -546,10 +546,18 @@ export function startFakeGitHub({ port = 8899, host = "127.0.0.1" } = {}) {
       return json(res, 200, list.slice(0, Math.min(100, Number(url.searchParams.get("per_page")) || 30)).map(shape));
     }
 
+    // PUT /repos/:o/:r/topics replaces every topic the repo has.
+    if (method === "PUT" && rest.length === 1 && rest[0] === "topics") {
+      if (takeFault("403-topics")) return json(res, 403, { message: "Resource not accessible by personal access token" });
+      repo.topics = Array.isArray(body?.names) ? body.names.map(String) : [];
+      return json(res, 200, { names: repo.topics });
+    }
+
     // 2. GET /repos/:o/:r/contents/:path...
     // PUT /repos/:o/:r/contents/:path — creates the branch and the initial commit in one request.
     // The server uses it ONLY to bootstrap an empty repository.
     if (method === "PUT" && rest[0] === "contents") {
+      if (takeFault("500-contents")) return json(res, 500, { message: "Server Error" });
       const path = rest.slice(1).join("/");
       const branch = body?.branch || repo.defaultBranch;
       const head = state.headCommit(full, branch);

@@ -8,8 +8,7 @@ consent secret selects their own GitHub PAT and their own account. Zero npm runt
 database, all state in memory.
 
 This is **not** a GitHub MCP passthrough. It exposes seven tools and nothing else.
-`docs/tool-interface.md` specifies every tool's results and how they are cut, including the
-changes still to build in `history`, `show_commit` and `create_repo`.
+`docs/tool-interface.md` specifies every tool's results and how they are cut.
 
 ## The tools
 
@@ -21,7 +20,7 @@ changes still to build in `history`, `show_commit` and `create_repo`.
 | `history` | Recent commits — who made each, when, and the message. Optional path filter. Read-only. |
 | `show_commit` | One commit — who made it, the message, and per-file diff. Read-only. |
 | `commit_edits` | Applies an ordered list of edits and pushes them as **one** commit. The only tool that edits markdown. |
-| `create_repo` | Creates a repository and seeds it with its own `INDEX.md`. Tagging it `remote-context` is not built yet. |
+| `create_repo` | Creates a repository, tags it `remote-context` and seeds it with its own `INDEX.md`. |
 
 Every tool except `create_repo` **requires** `repo`: a bare name (`"notes"`) or `"owner/name"`.
 The model is pointed at the handshake's list, but any repository the PAT can see resolves.
@@ -49,9 +48,9 @@ repository nobody is looking at.
 
 **The handshake lists only context repositories**: the ones carrying the `remote-context` GitHub
 topic among the 300 most recently pushed, so the model knows which notes exist before its first
-call. A repository opts in by being
-tagged (`gh repo edit owner/name --add-topic remote-context`, or by `create_repo` once its
-tagging is built), so there is no list to configure.
+call. A repository opts in by being tagged, by `create_repo` for the repositories it makes or with
+`gh repo edit owner/name --add-topic remote-context` for any other, so there is no list to
+configure.
 `handshakeFor` in `src/mcp.ts` builds the roster per person at connect time; its docstring says
 what goes out when GitHub is slow or failing. Nothing else lists repositories. Every other visible
 repository is used only to resolve a bare name, because a roster of everything a broadly-scoped
@@ -114,8 +113,8 @@ rather than presenting a partial list as complete.
 with an `INDEX.md` of `# <name>` plus the overview. The overview is meant to be the document a
 reader lands on first, not a one-line summary — it is that repository's router.
 
-Its effects on GitHub — the repository, its `remote-context` tag once built, then its first
-commit — **cannot be one transaction**, so they are reported separately. If the seeding commit
+Its effects on GitHub — the repository, its `remote-context` tag, then its first commit —
+**cannot be one transaction**, so they are reported separately. If the seeding commit
 fails, the result says the repository exists and is empty, and names the exact `commit_edits` call that finishes the job. It does not delete the
 repository it just made: destroying a namespace to tidy up an error is a far worse failure than an
 empty repository.
@@ -228,7 +227,7 @@ Both people add the same URL; the secret each types binds their session to their
 npm install && npm run build
 npm run test:unit       # 87 assertions: scanner, text edits, line deltas, byte fidelity — no network
 
-# integration: 320 assertions against a stateful fake GitHub
+# integration: 333 assertions against a stateful fake GitHub
 USER1_NAME=alice USER1_SECRET=secret-alice USER1_PAT=pat-alice \
 USER2_NAME=bob   USER2_SECRET=secret-bob   USER2_PAT=pat-bob \
 USER3_NAME=frank USER3_SECRET=secret-frank USER3_PAT=pat-frank \
