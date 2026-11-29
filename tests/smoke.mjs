@@ -972,9 +972,18 @@ gh.seed("alice/notes", { files: { "h1.md": "# One\n\nalpha\n", "h2.md": "# Two\n
   ok("a commit made elsewhere is read on the next call", fresh.text.includes("changed upstream"), fresh.text);
   const rsha = /· blob ([0-9a-f]{40}) ===/.exec(fresh.text)?.[1];
   const stored = shaOf("alice/reading", "guide.md");
+  const [plan, downloads] = [gh.log.length, tarballs()];
   const saved = await call(A, "commit_edits", { repo: "reading", message: "m", edits: [{ path: "guide.md", content: "# G\n", sha: rsha }] });
   ok("read's blob sha is the one commit_edits checks", rsha === stored && !saved.isError, saved.text);
+  const planGets = gh.log.slice(plan).filter((x) => x.method === "GET" && x.path !== "/user/repos");
+  ok("a save at the head already copied asks GitHub only for the head",
+    planGets.length > 0 && planGets.every((x) => /\/git\/ref\/heads\//.test(x.path)), planGets.map((x) => x.path).join(","));
   ok("a save is visible to the very next read", (await call(A, "read", { repo: "reading", paths: ["guide.md"] })).text.endsWith("===\n# G"));
+  ok("and that read downloads nothing", tarballs() === downloads, String(tarballs() - downloads));
+  await call(A, "commit_edits", { repo: "reading", message: "rm", edits: [{ path: "docs/deep/x.md", delete: true, sha: shaOf("alice/reading", "docs/deep/x.md") }] });
+  const emptied = await call(A, "read", { repo: "reading", paths: ["docs", "guide.md"] });
+  ok("a folder a save emptied is gone, as in git", /^=== docs: does not exist/m.test(emptied.text) && emptied.text.endsWith("===\n# G"), emptied.text);
+  ok("and the copy still came from the last one", tarballs() === downloads, String(tarballs() - downloads));
   const theirs = await call(BK, "read", { repo: "alice/reading", paths: ["guide.md"] });
   ok("a token that cannot see the repo cannot read the copy", theirs.isError && !theirs.text.includes("# G"), theirs.text.slice(0, 200));
 

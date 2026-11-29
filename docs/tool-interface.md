@@ -146,7 +146,8 @@ large to read.
 
 One call is one commit: every edit applies, or nothing is saved. Edits apply in order, so a later
 edit to the same file sees the earlier one's result. Up to 100 edits, and every path ends in
-`.md`. An edit is one of three kinds, told apart by its fields:
+`.md`. A repo too large to read (see read) cannot be edited either. An edit is one of three
+kinds, told apart by its fields:
 
 | Edit | Fields |
 | --- | --- |

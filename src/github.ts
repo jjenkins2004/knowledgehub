@@ -3,6 +3,9 @@
    EXECUTE is 3 mutative requests regardless of how many files changed. */
 
 import { createHash } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
+import { advance, headCopy } from "./copy.js";
 import { Doc, EditError, deltaInvariants, lineDelta, parseDoc, render, strReplace } from "./md.js";
 
 export const GITHUB_API_URL = (process.env.GITHUB_API_URL || "https://api.github.com").replace(/\/+$/, "");
@@ -54,8 +57,12 @@ const headersFor = (ctx: Ctx, accept = "application/vnd.github+json"): Record<st
   "User-Agent": "mcp-github-proxy",
 });
 
+/** A request whose connection failed, so GitHub may or may not have acted on it. Its message
+    already tells a save what to check. */
+class Unreachable extends ToolError {}
+
 function unreachable(err: unknown): never {
-  bail(
+  throw new Unreachable(
     `Could not connect (${err instanceof Error ? err.message : String(err)}). Try again in a minute; if this was a ` +
       `commit_edits call, check history first, since the save may have gone through.`
   );
@@ -226,17 +233,10 @@ export async function branchOf(ctx: Ctx): Promise<string> {
 
 export type TreeEntry = { path: string; mode: string; type: string; sha: string; size?: number };
 
-const isEmptyRepo = (r: GhRes) => r.status === 409 && /repository is empty/i.test(JSON.stringify(r.body || ""));
+/** A file git stores as bytes: not a folder, symlink or submodule. Only these are on a copy's disk. */
+export const isRegular = (e: TreeEntry) => e.type === "blob" && e.mode !== "120000";
 
-async function fetchTree(ctx: Ctx, ref: string, recursive: boolean, read = false): Promise<{ entries: TreeEntry[]; truncated: boolean }> {
-  const r = await gh(ctx, `/repos/${ctx.repo}/git/trees/${encodeURIComponent(ref)}${recursive ? "?recursive=1" : ""}`);
-  // A repository with no commits has no tree. That is "no files", not a failure — and reporting
-  // it as one made a freshly created repo look broken.
-  if (isEmptyRepo(r)) return { entries: [], truncated: false };
-  if (r.status !== 200) classify(ctx, r, "listing the repository tree", read);
-  // .sha here echoes the input and is NOT a tree sha — never read base_tree from it.
-  return { entries: (r.body.tree || []) as TreeEntry[], truncated: !!r.body.truncated };
-}
+const isEmptyRepo = (r: GhRes) => r.status === 409 && /repository is empty/i.test(JSON.stringify(r.body || ""));
 
 /** The commit the default branch points at, asked with the caller's own token. null for a repo
     with no commits. */
@@ -275,11 +275,18 @@ export async function tarballOf(ctx: Ctx, sha: string, max: number): Promise<Buf
   return Buffer.concat(parts);
 }
 
-/** The repo's regular files at one commit, with their blob shas, as its git tree lists them. */
-export async function blobsOf(ctx: Ctx, sha: string): Promise<TreeEntry[]> {
-  const { entries, truncated } = await fetchTree(ctx, sha, true, true);
-  if (truncated) bail(`${ctx.repo} has too many files to list at once, too many to read here.`);
-  return entries.filter((e) => e.type === "blob" && e.mode !== "120000");
+/** A commit's root tree sha, and every entry under it except folders: files, symlinks and
+    submodules, each with the mode and sha git stores. */
+export async function treeOf(ctx: Ctx, sha: string): Promise<{ tree: string; entries: TreeEntry[] }> {
+  const [commit, listing] = await Promise.all([
+    gh(ctx, `/repos/${ctx.repo}/git/commits/${sha}`),
+    gh(ctx, `/repos/${ctx.repo}/git/trees/${sha}?recursive=1`),
+  ]);
+  if (commit.status !== 200) classify(ctx, commit, "reading the repo", true);
+  if (listing.status !== 200) classify(ctx, listing, "listing the repo's files", true);
+  if (listing.body.truncated) bail(`${ctx.repo} has too many files to list at once, too many to read here.`);
+  // The listing's own sha echoes the commit it was asked for, so the tree sha comes from the commit.
+  return { tree: String(commit.body.tree.sha), entries: (listing.body.tree as TreeEntry[]).filter((e) => e.type !== "tree") };
 }
 
 /** One file's bytes as stored. */
@@ -544,51 +551,27 @@ export async function commitEdits(ctx: Ctx, message: string, edits: Edit[]): Pro
 
   const attempt = async (prior?: { snapshot: Map<string, string | null>; fresh: Map<string, string> }): Promise<Attempt> => {
     /* ---- PHASE 1: PLAN. Only GETs. ---- */
-    const ref = await readHeadRef(ctx, branch);
-    if (isEmptyRepo(ref)) {
-      return { kind: "done", result: await bootstrapEmptyRepo(ctx, branch, message, edits) };
-    }
-    if (ref.status !== 200) classify(ctx, ref, "reading the branch ref");
-    const headSha: string = ref.body.object.sha;
-
-    const commit = await gh(ctx, `/repos/${ctx.repo}/git/commits/${headSha}`);
-    if (commit.status !== 200) classify(ctx, commit, "reading the head commit");
-    const baseTreeSha: string = commit.body.tree.sha; // ONLY source of base_tree
-
-    const { entries, truncated } = await fetchTree(ctx, baseTreeSha, true);
-    const index = new Map<string, TreeEntry>();
-    for (const e of entries) if (e.type === "blob") index.set(e.path, e);
-
+    // The copy's errors are worded for reads, so they get the tail every failed save carries.
+    const copy = await headCopy(ctx).catch((err) => {
+      throw err instanceof ToolError && !(err instanceof Unreachable) ? new ToolError(`${err.message} Nothing was saved.`) : err;
+    });
+    if (!copy) return { kind: "done", result: await bootstrapEmptyRepo(ctx, branch, message, edits) };
+    const { sha: headSha, tree: baseTreeSha, entries: index } = copy;
     const touched = [...new Set(edits.map((e) => e.path))];
-    if (truncated) {
-      // Never silently skip validation. Resolve each touched path level by level.
-      for (const p of touched) {
-        if (!index.has(p)) {
-          const resolved = await resolvePath(ctx, baseTreeSha, p);
-          if (resolved) index.set(p, resolved);
-        }
-      }
-    }
 
-    // Pinned snapshot: content comes from the blob sha listed in THIS tree, never from
-    // /contents?ref=branch, which resolves live and could hand back a newer commit.
+    // Pinned snapshot: content comes from the copy at headSha, never from /contents?ref=branch,
+    // which resolves live and could hand back a newer commit.
     const working = new Map<string, Working>();
     const unreadable = new Map<string, string>(); // path -> why none of its edits can apply
     for (const p of touched) {
       const base = index.get(p);
       let raw = "";
       if (base && edits.some((e) => e.path === p && !("delete" in e))) {
-        if (base.type !== "blob" || base.mode === "120000" || base.mode === "160000") {
+        if (!isRegular(base)) {
           unreadable.set(p, `${p} is a symlink or submodule entry, not a regular file. Refusing to write it as text.`);
           continue;
         }
-        const blob = await gh(ctx, `/repos/${ctx.repo}/git/blobs/${base.sha}`);
-        if (blob.status !== 200) classify(ctx, blob, `reading ${p}`);
-        if (blob.body.encoding !== "base64") {
-          unreadable.set(p, `${p} came back with encoding "${blob.body.encoding}"; refusing to edit it.`);
-          continue;
-        }
-        raw = Buffer.from(String(blob.body.content).replace(/\s/g, ""), "base64").toString("utf8");
+        raw = await readFile(join(copy.dir, p), "utf8");
       }
       working.set(p, { path: p, doc: parseDoc(raw), baseRaw: raw, base, existedInBase: !!base, present: !!base, rewritten: false, seen: false });
     }
@@ -715,6 +698,7 @@ export async function commitEdits(ctx: Ctx, message: string, edits: Edit[]): Pro
     if (patch.status !== 200) classify(ctx, patch, "updating the branch");
 
     rememberCommit(ctx, branch, newCommit.body.sha);
+    advance(ctx, copy, { sha: newCommit.body.sha, tree: tree.body.sha }, pending, deletions.map((d) => d.path));
     return { kind: "done", result: { sha: newCommit.body.sha, files } };
   };
 
@@ -723,7 +707,7 @@ export async function commitEdits(ctx: Ctx, message: string, edits: Edit[]): Pro
 
   // Ref reads go briefly stale right after a push and produce spurious non-fast-forwards.
   await new Promise((r) => setTimeout(r, 1500));
-  const second = await attempt(first); // re-plans from scratch: fresh head, fresh tree, fresh blobs
+  const second = await attempt(first); // re-plans from the copy at the new head
   if (second.kind === "retry") {
     bail(`${ctx.repo} changed twice underneath this call while it was being saved. Nothing was saved; send it again.`);
   }
@@ -800,21 +784,6 @@ function applyOne(e: Edit, w: Working): void {
 
   if (!w.present) throw new EditError(`${w.path} does not exist. Create it by writing its whole content.`);
   w.doc = strReplace(w.doc, w.path, e.old_string, e.new_string, e.replace_all);
-}
-
-/** Walk a path segment by segment when the recursive tree came back truncated. */
-async function resolvePath(ctx: Ctx, treeSha: string, path: string): Promise<TreeEntry | null> {
-  const segs = path.split("/");
-  let sha = treeSha;
-  for (let i = 0; i < segs.length; i++) {
-    const { entries } = await fetchTree(ctx, sha, false);
-    const hit = entries.find((e) => e.path === segs[i]);
-    if (!hit) return null;
-    if (i === segs.length - 1) return { ...hit, path };
-    if (hit.type !== "tree") return null;
-    sha = hit.sha;
-  }
-  return null;
 }
 
 /** An empty repository — one with no commits at all — cannot be written through the git-data

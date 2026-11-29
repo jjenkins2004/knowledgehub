@@ -87,8 +87,13 @@ stale the first time someone renamed a project outside the connector.
 run needs `rg` on the `PATH`. Every
 call first asks GitHub for the branch head with the caller's own PAT, so a copy is never served
 to a token that cannot see the repository, and a commit made anywhere is seen on the next call.
-Only a new head costs a download: one tarball, unpacked under the system temp folder, plus a
-tree listing and one fetch per file that `.gitattributes` changed in the tarball. Only
+Only a new head costs a download: one tarball, unpacked under the system temp folder, fetched
+alongside the commit and its tree listing, plus one fetch per file that `.gitattributes` changed
+in the tarball. `commit_edits` plans from the copy, so a save at a copied head asks GitHub only for
+the head before its three mutative requests. Its commit costs no download either, because the new
+copy is made from the one it was planned from; only the first commit to an empty repository,
+which goes through `PUT /contents`, does. A repository the server cannot copy (too large, too many
+files to list, or over 200 files that `.gitattributes` changes) cannot be edited. Only
 regular files are unpacked, so a symlink in a repository cannot point a read at a file elsewhere
 on the server. Blob shas in `read` headers are computed from the
 bytes, the same way git does, so they are the shas `commit_edits` checks.
@@ -164,7 +169,7 @@ property, not an omission. On shutdown the server commits nothing.
 
 `commit_edits` runs two phases and the boundary is the guarantee.
 
-- **Plan** — validation, snapshot fetch, `sha` checks, applying every edit to in-memory
+- **Plan** — validation, reading the snapshot from the local copy, `sha` checks, applying every edit to in-memory
   buffers. Any failure aborts here having issued only `GET`s. Not "rolled back": no mutative
   request was ever sent. All failures in a batch are reported together, so a batch of 12 edits with
   3 defects costs one turn rather than three.
@@ -227,7 +232,7 @@ Both people add the same URL; the secret each types binds their session to their
 npm install && npm run build
 npm run test:unit       # 87 assertions: scanner, text edits, line deltas, byte fidelity — no network
 
-# integration: 333 assertions against a stateful fake GitHub
+# integration: 337 assertions against a stateful fake GitHub
 USER1_NAME=alice USER1_SECRET=secret-alice USER1_PAT=pat-alice \
 USER2_NAME=bob   USER2_SECRET=secret-bob   USER2_PAT=pat-bob \
 USER3_NAME=frank USER3_SECRET=secret-frank USER3_PAT=pat-frank \
