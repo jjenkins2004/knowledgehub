@@ -58,9 +58,11 @@ PAT can see would be a screenful of code repos.
 
 That resolution reads `GET /user/repos`, not `GET /users/:owner/repos` — the latter returns only
 *public* repositories even for your own account, so a private notes repo would not resolve by name
-at all. It is cached for five minutes, so a newly tagged repository can take that long to reach
-the handshake; a listing GitHub failed is not cached, and a miss refetches once before failing,
-so a repository created moments ago somewhere else still resolves.
+at all. The handshake uses a listing up to five minutes old, so a newly tagged repository can
+take that long to reach it. A bare name resolves against a listing up to an hour old, so a
+repository renamed or deleted, or a second repository given the same name, can take that long to
+be noticed. A listing GitHub failed is not cached, and a miss refetches once before failing, so a
+repository created moments ago somewhere else still resolves.
 
 ### Nothing narrows a connection except its PAT
 

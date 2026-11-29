@@ -162,13 +162,13 @@ export async function resolveRepo(user: User, arg: unknown): Promise<Ctx> {
 
 /** Resolve a bare name to "owner/name" against the visible set. A miss refetches once before
     failing, so a repo created moments ago in another session is not reported as nonexistent
-    merely because the roster is a few minutes old. */
+    merely because the listing is up to NAMES_TTL old. */
 async function findRepo(ctx: Ctx, name: string): Promise<string | null> {
   for (const fresh of [false, true]) {
     if (fresh) rosters.delete(ctx.id);
     let repos: RepoBrief[];
     try {
-      repos = await listRepos(ctx);
+      repos = await listRepos(ctx, NAMES_TTL);
     } catch {
       return null;
     }
@@ -393,6 +393,9 @@ export async function showCommit(ctx: Ctx, sha: string) {
     cause a wrong write. */
 type Cached<T> = { at: number; value: T };
 const ROSTER_TTL = 5 * 60_000;
+/** How old a listing can be and still resolve a bare name. The README's "There is no default
+    repository" gives what that costs. */
+const NAMES_TTL = 60 * 60_000;
 /** One repo a PAT can see, as listRepos returns it. `context` marks the ones tagged with
     CONTEXT_TOPIC, the only ones the handshake lists. */
 export type RepoBrief = { name: string; full: string; description: string; context: boolean };
@@ -409,14 +412,16 @@ function forgetRoster(id: string): void {
 }
 
 export function sweepCaches(now = Date.now()): void {
-  for (const [k, v] of rosters) if (now - v.at > ROSTER_TTL) rosters.delete(k);
+  // NAMES_TTL is the longest maxAge any caller of listRepos accepts.
+  for (const [k, v] of rosters) if (now - v.at > NAMES_TTL) rosters.delete(k);
 }
 
-/** Every repo this PAT can see. A listing GitHub failed partway is returned but not cached, so
-    one bad response does not empty the handshake roster for the whole TTL. */
-export async function listRepos(ctx: Ctx): Promise<RepoBrief[]> {
+/** Every repo this PAT can see, from a listing at most `maxAge` ms old. A listing GitHub failed
+    partway is returned but not cached, so one bad response does not empty the handshake roster
+    for ROSTER_TTL. */
+export async function listRepos(ctx: Ctx, maxAge = ROSTER_TTL): Promise<RepoBrief[]> {
   const hit = rosters.get(ctx.id);
-  if (hit && Date.now() - hit.at < ROSTER_TTL) return hit.value;
+  if (hit && Date.now() - hit.at < maxAge) return hit.value;
   const out: RepoBrief[] = [];
   let failed = false;
   // /user/repos, NOT /users/:owner/repos: the latter returns only PUBLIC repositories even for
