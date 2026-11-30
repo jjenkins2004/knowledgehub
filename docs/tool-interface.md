@@ -17,9 +17,10 @@ connector before the redesign.
 `repo` is required on every tool except `create_repo`: a name as the handshake lists it, bare or
 `owner/name`; any other repo the token can see also resolves.
 
-**Result budget: 60,000 characters.** Claude Code cuts an MCP tool result at 25,000 tokens by
-default and claude.ai at about 150,000 characters. Notes heavy with tables run near 3 characters
-a token, so 60,000 stays under both. The trials used 20,000, and three tasks lost a round to it.
+**Result budget: 100,000 characters**, set for claude.ai chat, where this connector is mostly
+used. claude.ai is thought to cut a tool result at about 150,000 characters, which has not been
+checked yet. Claude Code saves a result over about 50,000 characters to a file and shows the model
+a 2 KB preview, so a full result there costs the model an extra read. The trials used 20,000, and three tasks lost a round to it.
 A cut result always says what was cut and, when another call can get the rest, how to narrow or
 continue.
 
@@ -133,7 +134,7 @@ the budget, and ends with:
 A single line longer than the budget is cut inside the line, never between the two halves of a
 character:
 
-    --- line 1 of 1 is cut after 59,800 of its 320,012 characters: it is longer than one result can hold. ---
+    --- line 1 of 1 is cut after 99,781 of its 320,012 characters: it is longer than one result can hold. ---
 
 Files after that in the same call report `not shown, this result is full; read it on its own`
 with their line count and size. A missing path reports `does not exist; find it with glob`, a

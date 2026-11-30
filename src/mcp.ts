@@ -288,8 +288,8 @@ const int = (v: unknown, name: string) => {
 
 const plural = (n: number, word: string) => `${n.toLocaleString()} ${n === 1 ? word : word + "s"}`;
 
-/** The result budget docs/tool-interface.md sets, and says why it is 60,000. */
-const RESULT_BUDGET = 60_000;
+/** The result budget docs/tool-interface.md sets, and says why. */
+export const RESULT_BUDGET = 100_000;
 const LINE_CAP = 500;
 /** The most characters of one file's diff that show_commit returns. */
 const PATCH_CAP = 6000;

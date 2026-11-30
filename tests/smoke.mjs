@@ -1,6 +1,7 @@
 // End-to-end: OAuth walk, then the MCP tool layer against a stateful fake GitHub.
 // Run the server first with GITHUB_API_URL pointed at 127.0.0.1:8899 (see README).
 import { createHash, randomBytes } from "node:crypto";
+import { RESULT_BUDGET as BUDGET } from "../dist/mcp.js";
 import { gitBlobSha, startFakeGitHub } from "./fake-github.mjs";
 
 const B = "http://127.0.0.1:8787";
@@ -471,7 +472,7 @@ ok("an edit that destroys front matter is rejected",
   const many = Array.from({ length: 3000 }, (_, i) => `row ${i} ${"z".repeat(40)}`).join("\n");
   const big = await call(A, "commit_edits", { message: "big", edits: [{ path: "long.md", old_string: "start\n", new_string: `start\n${many}\n` }] });
   ok("a big edit lands", !big.isError, big.text.slice(0, 200));
-  ok("its changed lines stop within the result budget", big.text.length <= 60000, `len=${big.text.length}`);
+  ok("its changed lines stop within the result budget", big.text.length <= BUDGET, `len=${big.text.length}`);
   ok("and say how many more there are", /… [\d,]+ more changed lines; read the file to see them$/.test(big.text), big.text.slice(-200));
   const wide = await call(A, "commit_edits", { message: "wide", edits: [{ path: "wide.md", old_string: "x\n", new_string: `${"w".repeat(2000)}\n` }] });
   ok("a long changed line is shortened and says by how much", /^  3: w{500}… \[\+1,500 chars\]$/m.test(wide.text), wide.text.slice(0, 300));
@@ -788,10 +789,10 @@ gh.seed("alice/notes", { files: { "h1.md": "# One\n\nalpha\n", "h2.md": "# Two\n
   const huge = "x".repeat(200000);
   await call(A, "commit_edits", { message: "m", edits: [{ path: "big.md", old_string: "seed", new_string: "seed2" }] });
   const hist = await call(A, "history", { limit: 1 });
-  ok("REGRESSION a history result stays within the budget", hist.text.length <= 60000, `len=${hist.text.length}`);
+  ok("REGRESSION a history result stays within the budget", hist.text.length <= BUDGET, `len=${hist.text.length}`);
   const shaB = /^([0-9a-f]{7})/m.exec((hist.text.split("sha      date")[1] || "").trim())?.[1];
   const sc = await call(A, "show_commit", { sha: shaB });
-  ok("REGRESSION a show_commit result stays within the budget", sc.text.length <= 60000, `len=${sc.text.length}`);
+  ok("REGRESSION a show_commit result stays within the budget", sc.text.length <= BUDGET, `len=${sc.text.length}`);
   ok("REGRESSION limit is clamped, not trusted", !(await call(A, "history", { limit: 1e999 })).isError);
   ok("REGRESSION a fractional limit does not break the request", !(await call(A, "history", { limit: 1.5 })).isError);
 
@@ -801,9 +802,9 @@ gh.seed("alice/notes", { files: { "h1.md": "# One\n\nalpha\n", "h2.md": "# Two\n
   const monster = gh.state.externalEdit("alice/notes", "cap.md", "# Cap\n\ny\n");
   monster.message = "M".repeat(300000);
   const hh = await call(A, "history", { limit: 5 });
-  ok("REGRESSION a giant commit message cannot blow up a history result", hh.text.length <= 60000, `len=${hh.text.length}`);
+  ok("REGRESSION a giant commit message cannot blow up a history result", hh.text.length <= BUDGET, `len=${hh.text.length}`);
   const sc2 = await call(A, "show_commit", { sha: monster.sha });
-  ok("REGRESSION a giant commit message cannot blow up a show_commit result", sc2.text.length <= 60000, `len=${sc2.text.length}`);
+  ok("REGRESSION a giant commit message cannot blow up a show_commit result", sc2.text.length <= BUDGET, `len=${sc2.text.length}`);
   ok("REGRESSION truncation is disclosed rather than silent", /truncated/i.test(sc2.text), sc2.text.slice(-200));
 
   // 100 files with long paths, which a repo with deep folders can have: every header still
@@ -817,34 +818,32 @@ gh.seed("alice/notes", { files: { "h1.md": "# One\n\nalpha\n", "h2.md": "# Two\n
   const bulk = await call(A, "commit_edits", { message: "bulk", edits: many });
   ok("REGRESSION a 100-file commit lands", !bulk.isError, bulk.text.slice(0, 200));
   ok("REGRESSION a 100-file commit result fits the budget and lists every file",
-    bulk.text.length <= 60000 && (bulk.text.match(/ · created · /g) || []).length === 100, `len=${bulk.text.length}`);
+    bulk.text.length <= BUDGET && (bulk.text.match(/ · created · /g) || []).length === 100, `len=${bulk.text.length}`);
   const bulkSha = /saved as ([0-9a-f]{7})/.exec(bulk.text)?.[1];
   const bigShow = await call(A, "show_commit", { sha: bulkSha });
-  ok("REGRESSION a 100-file show_commit fits the budget", bigShow.text.length <= 60000, `len=${bigShow.text.length}`);
+  ok("REGRESSION a 100-file show_commit fits the budget", bigShow.text.length <= BUDGET, `len=${bigShow.text.length}`);
   ok("REGRESSION a 100-file show_commit still renders every file", (bigShow.text.match(/^--- /gm) || []).length === 100,
     `files rendered=${(bigShow.text.match(/^--- /gm) || []).length}`);
 
   // Paths long enough that the headers alone pass the budget: only the files that fit are listed.
-  gh.seed("alice/notes", { files: { "root.md": "# R\n\nx\n" } });
-  const deepPaths = await call(A, "commit_edits", {
-    message: "deep",
-    edits: Array.from({ length: 100 }, (_, i) => ({ path: `${"p".repeat(250)}/${"q".repeat(250)}/${String(i).padStart(3, "0")}-x.md`, content: "# D\n" })),
-  });
-  const deepShow = await call(A, "show_commit", { sha: /saved as ([0-9a-f]{7})/.exec(deepPaths.text)?.[1] });
+  // A commit pushed from elsewhere, since commit_edits caps a path at 512 characters.
+  const deepDir = Array(5).fill("p".repeat(250)).join("/");
+  const deep = gh.seed("alice/notes", { files: Object.fromEntries(Array.from({ length: 100 }, (_, i) => [`${deepDir}/${String(i).padStart(3, "0")}-x.md`, "# D\n"])) });
+  const deepShow = await call(A, "show_commit", { sha: deep.commit });
   const listed = Number(/\nnote: showing the first (\d+) of 100 changed files$/.exec(deepShow.text)?.[1]);
   ok("headers that pass the budget list the files that fit and say how many",
-    !deepPaths.isError && deepShow.text.length <= 60000 && listed > 0 && listed < 100 && (deepShow.text.match(/^--- /gm) || []).length === listed,
-    `len=${deepShow.text.length} listed=${listed} ${deepPaths.text.slice(0, 200)}`);
+    deepShow.text.length <= BUDGET && listed > 0 && listed < 100 && (deepShow.text.match(/^--- /gm) || []).length === listed,
+    `len=${deepShow.text.length} listed=${listed} ${deepShow.text.slice(0, 200)}`);
 
   // Diffs share the budget: one that does not fit is left out whole, and one file's diff stops at 6,000 characters.
   gh.seed("alice/notes", { files: { "root.md": "# R\n\nx\n" } });
   const wideDiffs = await call(A, "commit_edits", {
     message: "wide",
-    edits: Array.from({ length: 15 }, (_, i) => ({ path: `w${String(i).padStart(2, "0")}.md`, content: `${"w".repeat(5000)}\n` })),
+    edits: Array.from({ length: 25 }, (_, i) => ({ path: `w${String(i).padStart(2, "0")}.md`, content: `${"w".repeat(5000)}\n` })),
   });
   const wideShow = await call(A, "show_commit", { sha: /saved as ([0-9a-f]{7})/.exec(wideDiffs.text)?.[1] });
   ok("diffs that do not fit are left out whole, and every file is still listed",
-    wideShow.text.length <= 60000 && (wideShow.text.match(/^--- w\d\d\.md /gm) || []).length === 15 &&
+    wideShow.text.length <= BUDGET && (wideShow.text.match(/^--- w\d\d\.md /gm) || []).length === 25 &&
     /^\(diff not shown: the result is full; read the file for its current text\)$/m.test(wideShow.text), `len=${wideShow.text.length}`);
   const oneWide = await call(A, "commit_edits", { message: "one wide", edits: [{ path: "huge-line.md", content: `${"h".repeat(7000)}\n` }] });
   const oneShow = await call(A, "show_commit", { sha: /saved as ([0-9a-f]{7})/.exec(oneWide.text)?.[1] });
@@ -990,16 +989,16 @@ gh.seed("alice/notes", { files: { "h1.md": "# One\n\nalpha\n", "h2.md": "# Two\n
   // The budget holds for outlines, many files and lines longer than a whole result.
   const headings = "# Many\n\n" + Array.from({ length: 1500 }, (_, i) => `## Heading number ${i} with a longer title\n\nx\n`).join("\n");
   const oneLine = "{" + "\"k\": 1, ".repeat(40000) + "\"end\": 2}\n";
-  gh.seed("alice/budget", { files: { "many.md": headings, "one.json": oneLine, "a.md": "a".repeat(49000) + "\n", "b.md": "b\n".repeat(7350) } });
+  gh.seed("alice/budget", { files: { "many.md": headings, "one.json": oneLine, "a.md": "a".repeat(82000) + "\n", "b.md": "b\n".repeat(12250) } });
   const many2 = await call(A, "read", { repo: "budget", paths: ["many.md"] });
   ok("a long outline is shortened so the result stays in budget",
-    many2.text.length <= 66000 && /^outline: .* · …$/m.test(many2.text), `len=${many2.text.length}`);
+    many2.text.length <= BUDGET * 1.1 && /^outline: .* · …$/m.test(many2.text), `len=${many2.text.length}`);
   const one = await call(A, "read", { repo: "budget", paths: ["one.json"] });
   ok("a line longer than a whole result is cut, and says so",
-    one.text.length <= 66000 && /^--- line 1 of 1 is cut after [\d,]+ of its [\d,]+ characters: it is longer than one result can hold\. ---$/m.test(one.text),
+    one.text.length <= BUDGET * 1.1 && /^--- line 1 of 1 is cut after [\d,]+ of its [\d,]+ characters: it is longer than one result can hold\. ---$/m.test(one.text),
     `len=${one.text.length} ${one.text.slice(-200)}`);
   const ab = await call(A, "read", { repo: "budget", paths: ["a.md", "b.md"] });
-  ok("files that fit within 10% over the budget come back whole", !/--- cut/.test(ab.text) && ab.text.length <= 66000, ab.text.slice(-200));
+  ok("files that fit within 10% over the budget come back whole", !/--- cut/.test(ab.text) && ab.text.length <= BUDGET * 1.1, ab.text.slice(-200));
 
   // git archive applies .gitattributes, so the archive is not always the stored files.
   gh.seed("alice/attrs", { files: { "a.md": "# A\n\nx\n", "hidden.md": "# H\n" } });
@@ -1131,7 +1130,7 @@ gh.seed("alice/notes", { files: { "h1.md": "# One\n\nalpha\n", "h2.md": "# Two\n
   });
   const dense = await call(A, "grep", { repo: "dense", pattern: "needle" });
   ok("a file with too many matches shows its first few, and every file is shown",
-    dense.text.length <= 60000 && /^dense: 3,001 matches in 2 files for \/needle\/; showing \d+ from the 2 most-matched files \(the first \d+ matches of each\)$/m.test(dense.text) &&
+    dense.text.length <= BUDGET && /^dense: 3,001 matches in 2 files for \/needle\/; showing \d+ from the 2 most-matched files \(the first \d+ matches of each\)$/m.test(dense.text) &&
     dense.text.includes("small.md\n1:needle once"), `len=${dense.text.length} ${dense.text.slice(0, 300)}`);
   ok("it says how to see the rest of that file",
     /^… [\d,]+ more matches in this file; grep with path "big\.md" for all of them$/m.test(dense.text), dense.text.slice(-300));
@@ -1140,18 +1139,18 @@ gh.seed("alice/notes", { files: { "h1.md": "# One\n\nalpha\n", "h2.md": "# Two\n
   gh.seed("alice/wide", { files: manyFiles(200, (i) => `m/f${String(i).padStart(4, "0")}.md`) });
   const wide = await call(A, "grep", { repo: "wide", pattern: "needle", context: 0 });
   ok("files that do not fit are listed after the ones shown",
-    wide.text.length <= 60000 && /showing (\d+) from the \1 most-matched files \(the first match of each\), the rest are listed at the end/.test(wide.text) &&
+    wide.text.length <= BUDGET && /showing (\d+) from the \1 most-matched files \(the first match of each\), the rest are listed at the end/.test(wide.text) &&
     /\n\nAlso matching, not shown:\nm\/f\d{4}\.md   1 match\n/.test(wide.text) && wide.text.endsWith("m/f0199.md   1 match"), `len=${wide.text.length} ${wide.text.slice(-200)}`);
-  gh.seed("alice/wider", { files: manyFiles(1500, (i) => `${i < 900 ? "work" : "ref"}/a-longer-file-name-for-the-list-${String(i).padStart(4, "0")}.md`) });
+  gh.seed("alice/wider", { files: manyFiles(2500, (i) => `${i < 900 ? "work" : "ref"}/a-longer-file-name-for-the-list-${String(i).padStart(4, "0")}.md`) });
   const wider = await call(A, "grep", { repo: "wider", pattern: "needle", context: 0 });
   ok("a long list of left-out files becomes a count",
-    wider.text.length <= 60000 && /\n\nAlso matching, not shown: [\d,]+ more files; use output "folders" to see where they are\.$/.test(wider.text), wider.text.slice(-200));
+    wider.text.length <= BUDGET && /\n\nAlso matching, not shown: [\d,]+ more files; use output "folders" to see where they are\.$/.test(wider.text), wider.text.slice(-200));
   const widerFiles = await call(A, "grep", { repo: "wider", pattern: "needle", output: "files" });
   ok('output "files" that does not fit falls back to folders',
     /too many files to list, so here they are by folder/.test(widerFiles.text) && /^work\/\s+900 matches in 900 files$/m.test(widerFiles.text), widerFiles.text.slice(0, 300));
   const wideGlob = await call(A, "glob", { repo: "wider", pattern: "**" });
-  ok("glob counts by folder when the list does not fit", wideGlob.text.length <= 60000 &&
-    wideGlob.text.startsWith('wider: 1,500 files match "**", too many to list, so here they are by folder. Narrow the pattern to list one, e.g. "work/**".'), wideGlob.text.slice(0, 300));
+  ok("glob counts by folder when the list does not fit", wideGlob.text.length <= BUDGET &&
+    wideGlob.text.startsWith('wider: 2,500 files match "**", too many to list, so here they are by folder. Narrow the pattern to list one, e.g. "ref/**".'), wideGlob.text.slice(0, 300));
 }
 
 /* ---------------- repo is required, on every tool ---------------- */
